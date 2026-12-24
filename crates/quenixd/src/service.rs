@@ -58,7 +58,7 @@ use walkdir::WalkDir;
 use crate::policy::{PolicyDecision, check_allowed_roots, evaluate_policy, redact_url};
 use crate::session::{DaemonServices, SessionManager};
 use crate::store_helpers::{
-    hash_file_bytes, nix_hash_to_proto, node_to_file_meta, proto_to_nix_hash,
+    hash_async_reader, hash_file_bytes, nix_hash_to_proto, node_to_file_meta, proto_to_nix_hash,
     proto_to_sha256_bytes, std_to_proto_file_type,
 };
 
@@ -195,6 +195,22 @@ impl QuenixService {
         Ok((path, s.store_dir.clone()))
     }
 
+    /// Parses an absolute store path respecting custom `self.store_dir`.
+    fn parse_store_path<'a>(&self, raw_path: &'a str) -> Option<(StorePath, &'a Path)> {
+        if self.store_dir.trim_end_matches('/') == STORE_DIR {
+            StorePath::from_absolute_path_full(raw_path).ok()
+        } else {
+            let store_prefix = format!("{}/", self.store_dir.trim_end_matches('/'));
+            let rest = raw_path.strip_prefix(&store_prefix)?;
+            let (sp_part, tail) = match rest.split_once('/') {
+                Some((head, tail)) => (head, tail),
+                None => (rest, ""),
+            };
+            let sp = StorePath::from_bytes(sp_part.as_bytes()).ok()?;
+            Some((sp, Path::new(tail)))
+        }
+    }
+
     /// Resolves a `/nix/store/<hash>-<name>[/subpath...]` path in `PathInfoService`,
     /// optionally triggering realization (IFD) if `realize_if_needed` is true.
     async fn resolve_store_node(
@@ -203,24 +219,8 @@ impl QuenixService {
         raw_path: &str,
         realize_if_needed: bool,
     ) -> Result<Option<Node>, Status> {
-        let (sp, subpath_std) = if self.store_dir.trim_end_matches('/') == STORE_DIR {
-            let Ok(pair) = StorePath::from_absolute_path_full(raw_path) else {
-                return Ok(None);
-            };
-            pair
-        } else {
-            let store_prefix = format!("{}/", self.store_dir.trim_end_matches('/'));
-            let Some(rest) = raw_path.strip_prefix(&store_prefix) else {
-                return Ok(None);
-            };
-            let (sp_part, tail) = match rest.split_once('/') {
-                Some((head, tail)) => (head, tail),
-                None => (rest, ""),
-            };
-            let Ok(sp) = StorePath::from_bytes(sp_part.as_bytes()) else {
-                return Ok(None);
-            };
-            (sp, Path::new(tail))
+        let Some((sp, subpath_std)) = self.parse_store_path(raw_path) else {
+            return Ok(None);
         };
 
         let services = self.sessions.services();
@@ -272,6 +272,12 @@ impl QuenixService {
 
         if let Some(exp_proto) = expected_hash {
             let exp_nix = proto_to_nix_hash(exp_proto)?;
+            if !matches!(exp_nix, NixHash::Sha256(_)) {
+                return Err(Status::invalid_argument(format!(
+                    "expected NAR hash for CA path must be sha256, got {}",
+                    exp_nix.algo()
+                )));
+            }
             let actual_nix = NixHash::Sha256(nar_sha256);
             if exp_nix != actual_nix {
                 return Err(crate::errors::hash_mismatch(
@@ -329,57 +335,46 @@ impl QuenixService {
             )));
         }
 
-        let content = std::fs::read(path)
-            .map_err(|e| Status::internal(format!("failed to read {}: {e}", path.display())))?;
-        let file_sha256: [u8; 32] = Sha256::digest(&content).into();
+        let file = tokio::fs::File::open(path)
+            .await
+            .map_err(|e| Status::not_found(format!("{}: {e}", path.display())))?;
+        let mut reader = tokio::io::BufReader::new(file);
 
-        if let Some(exp_proto) = expected_hash {
-            let exp_nix = proto_to_nix_hash(exp_proto)?;
-            let actual_nix = match exp_nix {
-                NixHash::Sha256(_) => NixHash::Sha256(file_sha256),
-                NixHash::Sha512(_) => {
-                    let raw = hash_file_bytes(HashAlgo::Sha512, &mut content.as_slice())?;
-                    let arr: [u8; 64] = raw.as_ref().try_into().unwrap();
-                    NixHash::Sha512(Box::new(arr))
-                }
-                NixHash::Sha1(_) => {
-                    let raw = hash_file_bytes(HashAlgo::Sha1, &mut content.as_slice())?;
-                    let arr: [u8; 20] = raw.as_ref().try_into().unwrap();
-                    NixHash::Sha1(arr)
-                }
-                NixHash::Md5(_) => {
-                    let raw = hash_file_bytes(HashAlgo::Md5, &mut content.as_slice())?;
-                    let arr: [u8; 16] = raw.as_ref().try_into().unwrap();
-                    NixHash::Md5(arr)
-                }
-            };
-            if exp_nix != actual_nix {
-                return Err(crate::errors::hash_mismatch(
-                    name,
-                    Some(exp_proto.clone()),
-                    Some(nix_hash_to_proto(&actual_nix)),
-                ));
-            }
+        let exp_nix = expected_hash.map(proto_to_nix_hash).transpose()?;
+        let algo = exp_nix
+            .as_ref()
+            .map(NixHash::algo)
+            .unwrap_or(nix_compat::nixhash::HashAlgo::Sha256);
+
+        let services = self.sessions.services();
+        let mut writer = services.blob_engine.open_write().await;
+        let (blob_size, actual_hash) =
+            nix_compat::nixhash::copy_buf_hashed(&mut reader, &mut writer, algo)
+                .await
+                .map_err(|e| Status::internal(format!("failed to hash {}: {e}", path.display())))?;
+
+        if let Some(exp_hash) = exp_nix
+            && exp_hash != actual_hash
+        {
+            return Err(crate::errors::hash_mismatch(
+                name,
+                expected_hash.cloned(),
+                Some(nix_hash_to_proto(&actual_hash)),
+            ));
         }
 
         let sp_name = StorePathName::from_str(name)
             .map_err(|e| Status::invalid_argument(format!("invalid store path name '{name}': {e}")))?;
-        let ca_hash = CAHash::Flat(NixHash::Sha256(file_sha256));
+        let ca_hash = CAHash::Flat(actual_hash);
         let store_path = build_ca_path(sp_name, false, &ca_hash.hash(), [], false).to_owned();
 
-        let services = self.sessions.services();
-        let mut writer = services.blob_engine.open_write().await;
-        writer
-            .write_all(&content)
-            .await
-            .map_err(|e| Status::internal(format!("blob write failed: {e}")))?;
         let digest = writer
             .close()
             .await
             .map_err(|e| Status::internal(format!("blob close failed: {e}")))?;
         let node = Node::File {
             digest,
-            size: content.len() as u64,
+            size: blob_size,
             executable: false,
         };
         let (nar_size, nar_sha256) = services
@@ -459,7 +454,7 @@ impl QuenixService {
         let _cleanup = CleanupDir(tmp_dir.clone());
 
         let mut clone_cmd = tokio::process::Command::new("git");
-        clone_cmd.arg("clone");
+        clone_cmd.args(["-c", "core.autocrlf=false", "clone"]);
         if git.shallow {
             clone_cmd.args(["--depth", "1"]);
         }
@@ -510,10 +505,21 @@ impl QuenixService {
                 .await
                 .map_err(|e| Status::internal(format!("failed to invoke git checkout: {e}")))?;
             if !co_status.success() {
-                return Err(Status::internal(format!(
+                let msg = format!(
                     "git checkout {} failed with status {co_status}",
                     git.rev
-                )));
+                );
+                self.emit_event(OperationEvent {
+                    session_id: session_id.to_string(),
+                    store_path: name.to_string(),
+                    stage: OperationStage::Failed as i32,
+                    cached: false,
+                    current: 0,
+                    total: 1,
+                    timestamp: None,
+                    message: msg.clone(),
+                });
+                return Err(Status::internal(msg));
             }
             if git.submodules {
                 let sub_status = tokio::process::Command::new("git")
@@ -529,9 +535,20 @@ impl QuenixService {
                     .await
                     .map_err(|e| Status::internal(format!("failed to update submodules: {e}")))?;
                 if !sub_status.success() {
-                    return Err(Status::internal(format!(
+                    let msg = format!(
                         "git submodule update failed with status {sub_status}"
-                    )));
+                    );
+                    self.emit_event(OperationEvent {
+                        session_id: session_id.to_string(),
+                        store_path: name.to_string(),
+                        stage: OperationStage::Failed as i32,
+                        cached: false,
+                        current: 0,
+                        total: 1,
+                        timestamp: None,
+                        message: msg.clone(),
+                    });
+                    return Err(Status::internal(msg));
                 }
             }
         }
@@ -929,6 +946,20 @@ impl EvalBridge for QuenixService {
         let r = req.into_inner();
         let algo = HashAlgo::try_from(r.algo).unwrap_or(HashAlgo::Unspecified);
         let raw_str = String::from_utf8_lossy(&r.path);
+        let mem_bytes = if raw_str == COREPKGS_FETCHURL_PATH {
+            Some(Bytes::from_static(COREPKGS_FETCHURL_NIX))
+        } else {
+            self.sessions.find_store_file(&raw_str)
+        };
+        if let Some(data) = mem_bytes {
+            let raw = hash_file_bytes(algo, &mut data.as_ref())?;
+            return Ok(Response::new(HashFileResponse {
+                digest: Some(HashDigest {
+                    algo: algo as i32,
+                    format: Some(hash_digest::Format::Raw(raw)),
+                }),
+            }));
+        }
         if let Some(node) = self
             .resolve_store_node(&r.session_id, &raw_str, r.realize_if_needed)
             .await?
@@ -944,12 +975,7 @@ impl EvalBridge for QuenixService {
                 .await
                 .map_err(|e| Status::internal(e.to_string()))?
                 .ok_or_else(|| Status::not_found(format!("missing blob {digest}")))?;
-            let mut data = Vec::with_capacity(size as usize);
-            reader
-                .read_to_end(&mut data)
-                .await
-                .map_err(|e| Status::internal(e.to_string()))?;
-            let raw = hash_file_bytes(algo, &mut data.as_slice())?;
+            let raw = hash_async_reader(algo, &mut reader).await?;
             return Ok(Response::new(HashFileResponse {
                 digest: Some(HashDigest {
                     algo: algo as i32,
@@ -975,6 +1001,21 @@ impl EvalBridge for QuenixService {
         req: Request<PathRequest>,
     ) -> Result<Response<CanonicalizePathResponse>, Status> {
         let r = req.into_inner();
+        let raw_str = String::from_utf8_lossy(&r.path);
+        if raw_str == COREPKGS_FETCHURL_PATH || self.sessions.find_store_file(&raw_str).is_some() {
+            return Ok(Response::new(CanonicalizePathResponse {
+                canonical_path: r.path,
+            }));
+        }
+        if self
+            .resolve_store_node(&r.session_id, &raw_str, r.realize_if_needed)
+            .await?
+            .is_some()
+        {
+            return Ok(Response::new(CanonicalizePathResponse {
+                canonical_path: r.path,
+            }));
+        }
         let (path, _) = self.validate_session_path(&r.session_id, &r.path, PolicyKind::FsRead)?;
         let canon = std::fs::canonicalize(&path)
             .map_err(|e| Status::not_found(format!("{}: {e}", path.display())))?;
@@ -1517,7 +1558,7 @@ impl EvalBridge for QuenixService {
                 .write()
                 .add_derivation(drv_name, unverified.into_parts().0)
             {
-                tracing::debug!(drv = %r.name, error = %e, "could not verify derivation in KnownPaths yet");
+                tracing::warn!(drv = %r.name, error = %e, "could not verify derivation in KnownPaths yet");
             }
 
             (drv_sp.to_absolute_path(), outputs, hdm)
@@ -1577,12 +1618,12 @@ impl EvalBridge for QuenixService {
                     return;
                 }
 
-                let sp = match StorePath::from_absolute_path(store_path_str.as_bytes()) {
-                    Ok(p) => p,
-                    Err(e) => {
+                let sp = match svc.parse_store_path(&store_path_str) {
+                    Some((p, _)) => p,
+                    None => {
                         let _ = tx
                             .send(Err(Status::invalid_argument(format!(
-                                "invalid store path '{store_path_str}': {e}"
+                                "invalid store path '{store_path_str}'"
                             ))))
                             .await;
                         if !r.keep_going {
@@ -1688,7 +1729,14 @@ impl EvalBridge for QuenixService {
                             }))
                             .await;
                         if !r.keep_going {
-                            let _ = tx.send(Err(Status::aborted(e.to_string()))).await;
+                            let _ = tx
+                                .send(Err(crate::errors::build_failed(
+                                    &store_path_str,
+                                    quenix_proto::common::v1::build_failed_error::Cause::Other(
+                                        e.to_string(),
+                                    ),
+                                )))
+                                .await;
                             return;
                         }
                     }

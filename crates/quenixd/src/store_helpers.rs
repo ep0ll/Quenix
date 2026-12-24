@@ -11,6 +11,7 @@ use quenix_proto::common::v1::{
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 use snix_castore::Node;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tonic::Status;
 
 pub fn proto_to_nix_hash(h: &HashDigest) -> Result<NixHash, Status> {
@@ -123,6 +124,36 @@ pub fn hash_file_bytes(algo: HashAlgo, reader: &mut dyn Read) -> Result<Bytes, S
             loop {
                 let n = reader
                     .read(&mut buf)
+                    .map_err(|e| Status::internal(e.to_string()))?;
+                if n == 0 {
+                    break;
+                }
+                h.update(&buf[..n]);
+            }
+            Ok(Bytes::copy_from_slice(&h.finalize()))
+        }};
+    }
+    match algo {
+        HashAlgo::Sha256 => do_hash!(Sha256),
+        HashAlgo::Sha512 => do_hash!(Sha512),
+        HashAlgo::Sha1 => do_hash!(Sha1),
+        HashAlgo::Md5 => do_hash!(Md5),
+        _ => Err(Status::invalid_argument("unsupported hash algorithm")),
+    }
+}
+
+pub async fn hash_async_reader<R: AsyncRead + Unpin>(
+    algo: HashAlgo,
+    reader: &mut R,
+) -> Result<Bytes, Status> {
+    let mut buf = [0u8; 64 * 1024];
+    macro_rules! do_hash {
+        ($hasher:ty) => {{
+            let mut h = <$hasher>::new();
+            loop {
+                let n = reader
+                    .read(&mut buf)
+                    .await
                     .map_err(|e| Status::internal(e.to_string()))?;
                 if n == 0 {
                     break;
