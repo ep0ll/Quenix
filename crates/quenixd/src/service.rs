@@ -13,7 +13,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 use futures::StreamExt;
 use nix_compat::nixhash::{CAHash, CAHashMode, NixHash};
-use nix_compat::store_path::{StorePath, StorePathName, build_ca_path, build_text_path};
+use nix_compat::store_path::{
+    STORE_DIR, StorePath, StorePathName, build_ca_path, build_text_path_from_content_digest,
+};
+use snix_castore::directoryservice::traversal::descend_to;
+use snix_store::import::import_path_as_nar_ca;
 use quenix_proto::caps;
 use quenix_proto::common::v1::{
     ApiCap, FileMeta, FileType as ProtoFileType, HashAlgo, HashDigest, OperationEvent,
@@ -126,11 +130,11 @@ impl QuenixService {
             },
             ApiCap {
                 id: caps::FETCH_GIT.to_string(),
-                enabled: false,
+                enabled: true,
                 deprecated: false,
-                disabled_reason: "unimplemented".to_string(),
-                disabled_reason_msg: "git fetcher backend is not yet wired".to_string(),
-                disabled_alternative: "use fetchTarball for archive URLs".to_string(),
+                disabled_reason: String::new(),
+                disabled_reason_msg: String::new(),
+                disabled_alternative: String::new(),
             },
             ApiCap {
                 id: caps::CONTROL_SESSION_TUNNEL.to_string(),
@@ -199,16 +203,24 @@ impl QuenixService {
         raw_path: &str,
         realize_if_needed: bool,
     ) -> Result<Option<Node>, Status> {
-        let store_prefix = format!("{}/", self.store_dir.trim_end_matches('/'));
-        let Some(rest) = raw_path.strip_prefix(&store_prefix) else {
-            return Ok(None);
-        };
-        let (sp_part, subpath) = match rest.split_once('/') {
-            Some((head, tail)) => (head, tail.trim_matches('/')),
-            None => (rest, ""),
-        };
-        let Ok(sp) = StorePath::from_bytes(sp_part.as_bytes()) else {
-            return Ok(None);
+        let (sp, subpath_std) = if self.store_dir.trim_end_matches('/') == STORE_DIR {
+            let Ok(pair) = StorePath::from_absolute_path_full(raw_path) else {
+                return Ok(None);
+            };
+            pair
+        } else {
+            let store_prefix = format!("{}/", self.store_dir.trim_end_matches('/'));
+            let Some(rest) = raw_path.strip_prefix(&store_prefix) else {
+                return Ok(None);
+            };
+            let (sp_part, tail) = match rest.split_once('/') {
+                Some((head, tail)) => (head, tail),
+                None => (rest, ""),
+            };
+            let Ok(sp) = StorePath::from_bytes(sp_part.as_bytes()) else {
+                return Ok(None);
+            };
+            (sp, Path::new(tail))
         };
 
         let services = self.sessions.services();
@@ -230,30 +242,19 @@ impl QuenixService {
             return Ok(None);
         };
 
-        let mut current = info.node;
-        if subpath.is_empty() {
-            return Ok(Some(current));
+        let trimmed = subpath_std.to_string_lossy();
+        let trimmed = trimmed.trim_matches('/');
+        if trimmed.is_empty() {
+            return Ok(Some(info.node));
         }
 
-        for component in subpath.split('/').filter(|c| !c.is_empty()) {
-            match current {
-                Node::Directory { digest, .. } => {
-                    let dir = services
-                        .directory_service
-                        .get(&digest)
-                        .await
-                        .map_err(|e| Status::internal(format!("directory lookup failed: {e}")))?
-                        .ok_or_else(|| Status::not_found(format!("missing directory {digest}")))?;
-                    let Some((_, child)) = dir.nodes().find(|(n, _)| n.as_ref() == component.as_bytes()) else {
-                        return Ok(None);
-                    };
-                    current = child.clone();
-                }
-                _ => return Ok(None),
-            }
-        }
+        let castore_path: snix_castore::PathBuf = trimmed
+            .parse()
+            .map_err(|e| Status::invalid_argument(format!("invalid subpath '{trimmed}': {e}")))?;
 
-        Ok(Some(current))
+        descend_to(&services.directory_service, info.node, castore_path)
+            .await
+            .map_err(|e| Status::internal(format!("directory traversal failed: {e}")))
     }
 
     async fn persist_node_as_ca(
@@ -310,6 +311,288 @@ impl QuenixService {
             nar_size,
             references: Vec::new(),
             deriver: String::new(),
+        })
+    }
+
+    async fn persist_flat_file_as_ca(
+        &self,
+        name: &str,
+        path: &Path,
+        expected_hash: Option<&HashDigest>,
+    ) -> Result<StorePathInfo, Status> {
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|e| Status::not_found(format!("{}: {e}", path.display())))?;
+        if !meta.file_type().is_file() {
+            return Err(Status::invalid_argument(format!(
+                "non-recursive import requires a regular file: {}",
+                path.display()
+            )));
+        }
+
+        let content = std::fs::read(path)
+            .map_err(|e| Status::internal(format!("failed to read {}: {e}", path.display())))?;
+        let file_sha256: [u8; 32] = Sha256::digest(&content).into();
+
+        if let Some(exp_proto) = expected_hash {
+            let exp_nix = proto_to_nix_hash(exp_proto)?;
+            let actual_nix = match exp_nix {
+                NixHash::Sha256(_) => NixHash::Sha256(file_sha256),
+                NixHash::Sha512(_) => {
+                    let raw = hash_file_bytes(HashAlgo::Sha512, &mut content.as_slice())?;
+                    let arr: [u8; 64] = raw.as_ref().try_into().unwrap();
+                    NixHash::Sha512(Box::new(arr))
+                }
+                NixHash::Sha1(_) => {
+                    let raw = hash_file_bytes(HashAlgo::Sha1, &mut content.as_slice())?;
+                    let arr: [u8; 20] = raw.as_ref().try_into().unwrap();
+                    NixHash::Sha1(arr)
+                }
+                NixHash::Md5(_) => {
+                    let raw = hash_file_bytes(HashAlgo::Md5, &mut content.as_slice())?;
+                    let arr: [u8; 16] = raw.as_ref().try_into().unwrap();
+                    NixHash::Md5(arr)
+                }
+            };
+            if exp_nix != actual_nix {
+                return Err(crate::errors::hash_mismatch(
+                    name,
+                    Some(exp_proto.clone()),
+                    Some(nix_hash_to_proto(&actual_nix)),
+                ));
+            }
+        }
+
+        let sp_name = StorePathName::from_str(name)
+            .map_err(|e| Status::invalid_argument(format!("invalid store path name '{name}': {e}")))?;
+        let ca_hash = CAHash::Flat(NixHash::Sha256(file_sha256));
+        let store_path = build_ca_path(sp_name, false, &ca_hash.hash(), [], false).to_owned();
+
+        let services = self.sessions.services();
+        let mut writer = services.blob_engine.open_write().await;
+        writer
+            .write_all(&content)
+            .await
+            .map_err(|e| Status::internal(format!("blob write failed: {e}")))?;
+        let digest = writer
+            .close()
+            .await
+            .map_err(|e| Status::internal(format!("blob close failed: {e}")))?;
+        let node = Node::File {
+            digest,
+            size: content.len() as u64,
+            executable: false,
+        };
+        let (nar_size, nar_sha256) = services
+            .nar_calculation_service
+            .calculate_nar(&node)
+            .await
+            .map_err(|e| Status::internal(format!("failed to calculate NAR: {e}")))?;
+
+        let path_info = PathInfo {
+            store_path: store_path.clone(),
+            node,
+            references: vec![],
+            nar_size,
+            nar_sha256,
+            signatures: vec![],
+            deriver: None,
+            ca: Some(ca_hash),
+        };
+        services
+            .path_info_service
+            .put(path_info)
+            .await
+            .map_err(|e| Status::internal(format!("failed to persist PathInfo: {e}")))?;
+
+        Ok(StorePathInfo {
+            store_path: store_path.to_absolute_path(),
+            nar_sha256: Bytes::copy_from_slice(&nar_sha256),
+            nar_size,
+            references: Vec::new(),
+            deriver: String::new(),
+        })
+    }
+
+    async fn fetch_git(
+        &self,
+        session_id: &str,
+        name: &str,
+        git: quenix_proto::eval::v1::GitFetch,
+    ) -> Result<FetchSourceResponse, Status> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| Status::invalid_argument("unknown session_id"))?;
+        let (final_url, converted) = {
+            let s = session.read();
+            match evaluate_policy(&s.source_policies, PolicyKind::Git, &git.url) {
+                PolicyDecision::Allow => (git.url.clone(), false),
+                PolicyDecision::Deny { reason } => {
+                    return Err(crate::errors::policy_denied(
+                        PolicyKind::Git,
+                        &git.url,
+                        &reason,
+                    ));
+                }
+                PolicyDecision::Convert { new_identifier } => (new_identifier, true),
+            }
+        };
+
+        self.emit_event(OperationEvent {
+            session_id: session_id.to_string(),
+            store_path: name.to_string(),
+            stage: OperationStage::Fetching as i32,
+            cached: false,
+            current: 0,
+            total: 1,
+            timestamp: None,
+            message: format!("fetching git {}", redact_url(&final_url)),
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!("quenix-git-{}", uuid::Uuid::new_v4()));
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = CleanupDir(tmp_dir.clone());
+
+        let mut clone_cmd = tokio::process::Command::new("git");
+        clone_cmd.arg("clone");
+        if git.shallow {
+            clone_cmd.args(["--depth", "1"]);
+        }
+        if !git.r#ref.is_empty() && git.rev.is_empty() {
+            clone_cmd.args(["--branch", &git.r#ref]);
+        }
+        if git.submodules {
+            clone_cmd.arg("--recurse-submodules");
+        }
+        if !git.rev.is_empty() {
+            clone_cmd.arg("--no-checkout");
+        }
+        clone_cmd.arg(&final_url).arg(&tmp_dir);
+
+        let status = clone_cmd
+            .status()
+            .await
+            .map_err(|e| Status::internal(format!("failed to invoke git: {e}")))?;
+        if !status.success() {
+            return Err(Status::internal(format!(
+                "git clone failed with status {status} for {}",
+                redact_url(&final_url)
+            )));
+        }
+
+        if git.all_refs {
+            let _ = tokio::process::Command::new("git")
+                .args(["-C", &tmp_dir.to_string_lossy(), "fetch", "--all", "--tags"])
+                .status()
+                .await;
+        }
+
+        if !git.rev.is_empty() {
+            let co_status = tokio::process::Command::new("git")
+                .args(["-C", &tmp_dir.to_string_lossy(), "checkout", &git.rev])
+                .status()
+                .await
+                .map_err(|e| Status::internal(format!("failed to invoke git checkout: {e}")))?;
+            if !co_status.success() {
+                return Err(Status::internal(format!(
+                    "git checkout {} failed with status {co_status}",
+                    git.rev
+                )));
+            }
+            if git.submodules {
+                let sub_status = tokio::process::Command::new("git")
+                    .args([
+                        "-C",
+                        &tmp_dir.to_string_lossy(),
+                        "submodule",
+                        "update",
+                        "--init",
+                        "--recursive",
+                    ])
+                    .status()
+                    .await
+                    .map_err(|e| Status::internal(format!("failed to update submodules: {e}")))?;
+                if !sub_status.success() {
+                    return Err(Status::internal(format!(
+                        "git submodule update failed with status {sub_status}"
+                    )));
+                }
+            }
+        }
+
+        let mut metadata = HashMap::new();
+        if converted {
+            metadata.insert("policy_converted".to_string(), "true".to_string());
+        }
+        if let Ok(out) = tokio::process::Command::new("git")
+            .args([
+                "-C",
+                &tmp_dir.to_string_lossy(),
+                "log",
+                "-1",
+                "--format=%H%n%ct%n%cI",
+            ])
+            .output()
+            .await
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut lines = text.lines();
+            if let Some(rev) = lines.next() {
+                let rev = rev.trim();
+                metadata.insert("rev".to_string(), rev.to_string());
+                if rev.len() >= 7 {
+                    metadata.insert("shortRev".to_string(), rev[..7].to_string());
+                }
+            }
+            if let Some(ct) = lines.next() {
+                metadata.insert("lastModified".to_string(), ct.trim().to_string());
+            }
+            if let Some(ci) = lines.next() {
+                metadata.insert("lastModifiedDate".to_string(), ci.trim().to_string());
+            }
+        }
+
+        // Remove `.git` before ingesting into castore (matches Nix fetchGit semantics).
+        let dot_git = tmp_dir.join(".git");
+        if dot_git.exists() {
+            let _ = std::fs::remove_dir_all(&dot_git);
+        }
+
+        let services = self.sessions.services();
+        let node = ingest_path(
+            services.blob_engine.clone(),
+            services.directory_service.clone(),
+            &tmp_dir,
+            None::<&ReferenceScanner<Vec<u8>>>,
+        )
+        .await
+        .map_err(|e| Status::internal(format!("failed to ingest git tree: {e}")))?;
+
+        let info = self
+            .persist_node_as_ca(name, node, git.expected_nar_hash.as_ref())
+            .await?;
+
+        self.emit_event(OperationEvent {
+            session_id: session_id.to_string(),
+            store_path: info.store_path.clone(),
+            stage: OperationStage::Completed as i32,
+            cached: false,
+            current: 1,
+            total: 1,
+            timestamp: None,
+            message: "git fetch completed".to_string(),
+        });
+
+        Ok(FetchSourceResponse {
+            store_path: info.store_path,
+            deferred: false,
+            metadata,
         })
     }
 }
@@ -742,7 +1025,37 @@ impl EvalBridge for QuenixService {
             String::from_utf8_lossy(&r.name).to_string()
         };
 
+        if !r.recursive {
+            let info = self
+                .persist_flat_file_as_ca(&name, &path, r.expected_hash.as_ref())
+                .await?;
+            return Ok(Response::new(info));
+        }
+
         let services = self.sessions.services();
+        if r.expected_hash.is_none() {
+            let sp_name = StorePathName::from_str(&name).map_err(|e| {
+                Status::invalid_argument(format!("invalid store path name '{name}': {e}"))
+            })?;
+            let path_info = import_path_as_nar_ca(
+                &path,
+                sp_name,
+                services.blob_engine.clone(),
+                services.directory_service.clone(),
+                services.path_info_service.clone(),
+                services.nar_calculation_service.clone(),
+            )
+            .await
+            .map_err(|e| Status::internal(format!("failed to ingest {}: {e}", path.display())))?;
+            return Ok(Response::new(StorePathInfo {
+                store_path: path_info.store_path.to_absolute_path(),
+                nar_sha256: Bytes::copy_from_slice(&path_info.nar_sha256),
+                nar_size: path_info.nar_size,
+                references: Vec::new(),
+                deriver: String::new(),
+            }));
+        }
+
         let node = ingest_path(
             services.blob_engine.clone(),
             services.directory_service.clone(),
@@ -775,8 +1088,13 @@ impl EvalBridge for QuenixService {
             .collect();
         let sp_name = StorePathName::from_str(&name)
             .map_err(|e| Status::invalid_argument(format!("invalid store path name: {e}")))?;
-        let store_path =
-            build_text_path(sp_name, &r.content, refs.iter().map(|p| p.as_ref())).to_owned();
+        let content_digest: [u8; 32] = Sha256::digest(&r.content).into();
+        let store_path = build_text_path_from_content_digest(
+            sp_name,
+            content_digest,
+            refs.iter().map(|p| p.as_ref()),
+        )
+        .to_owned();
         let store_path_abs = store_path.to_absolute_path();
 
         let services = self.sessions.services();
@@ -808,7 +1126,7 @@ impl EvalBridge for QuenixService {
             nar_sha256,
             signatures: vec![],
             deriver: None,
-            ca: Some(CAHash::Text(Sha256::digest(&r.content).into())),
+            ca: Some(CAHash::Text(content_digest)),
         };
         services
             .path_info_service
@@ -856,6 +1174,19 @@ impl EvalBridge for QuenixService {
         } else {
             String::from_utf8_lossy(&start.name).to_string()
         };
+
+        if !start.recursive {
+            let info = self
+                .persist_flat_file_as_ca(&name, &root_path, start.expected_hash.as_ref())
+                .await?;
+            let (tx, rx) = mpsc::channel(1);
+            let _ = tx
+                .send(Ok(FilteredIngestServerMessage {
+                    kind: Some(filtered_ingest_server_message::Kind::Result(info)),
+                }))
+                .await;
+            return Ok(Response::new(Box::pin(ReceiverStream::new(rx))));
+        }
 
         let svc = self.clone();
         let (tx, rx) = mpsc::channel(16);
@@ -1012,9 +1343,9 @@ impl EvalBridge for QuenixService {
                 let nix_hash = proto_to_nix_hash(hash)?;
                 (PolicyKind::Url, e.url, FetchSpec::Executable(nix_hash))
             }
-            Some(fetch_source_request::Source::Git(_)) => {
-                return Err(Status::unimplemented(
-                    "fetchGit backend not yet wired in quenixd",
+            Some(fetch_source_request::Source::Git(g)) => {
+                return Ok(Response::new(
+                    self.fetch_git(&r.session_id, &name_str, g).await?,
                 ));
             }
             None => return Err(Status::invalid_argument("missing fetch source")),
