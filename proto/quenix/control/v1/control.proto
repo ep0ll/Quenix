@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Control service modeled after BuildKit's api/services/control/control.proto.
-// Used by the Quenix CLI for daemon status, build progress streaming, GC/prune,
-// and optional bidirectional session forwarding.
+// Reuses quenix.common.v1 canonical types for ServerInfo and OperationEvent.
 
 syntax = "proto3";
 
 package quenix.control.v1;
 
 import "google/protobuf/timestamp.proto";
+import "quenix/common/v1/caps.proto";
+import "quenix/common/v1/types.proto";
 
 option go_package = "quenix.dev/proto/control/v1;controlv1";
 
@@ -17,20 +18,16 @@ service Control {
   rpc Prune(PruneRequest) returns (stream UsageRecord);
   rpc AddTempRoot(RootRequest) returns (RootResponse);
   rpc AddIndirectRoot(IndirectRootRequest) returns (RootResponse);
-  rpc WatchStatus(WatchStatusRequest) returns (stream StatusEvent);
-  // Future: multiplexed bidirectional session tunnel (fsutil/secrets/SSH)
-  // analogous to BuildKit's Control.Session.
+  rpc WatchStatus(WatchStatusRequest) returns (stream quenix.common.v1.OperationEvent);
+  // Future (apicap: "control.session_tunnel"): multiplexed bidirectional tunnel
+  // (fsutil/secrets/SSH) analogous to BuildKit's Control.Session.
   rpc Session(stream BytesMessage) returns (stream BytesMessage);
 }
 
 message InfoRequest {}
 
 message InfoResponse {
-  string version = 1;
-  string store_dir = 2;
-  repeated string build_backends = 3; // e.g., "bwrap", "oci", "grpc"
-  uint32 max_concurrent_jobs = 4;
-  uint32 max_concurrent_fetches = 5;
+  quenix.common.v1.ServerInfo server_info = 1;
 }
 
 message DiskUsageRequest {
@@ -48,12 +45,14 @@ message UsageRecord {
   google.protobuf.Timestamp created_at = 4;
   google.protobuf.Timestamp last_used_at = 5;
   string record_type = 6; // "source", "output", "derivation"
+  reserved 7 to 12;
 }
 
 message PruneRequest {
   bool all = 1;
   int64 keep_duration_seconds = 2;
   uint64 min_free_space_bytes = 3;
+  reserved 4 to 10;
 }
 
 message RootRequest {
@@ -69,16 +68,8 @@ message IndirectRootRequest {
 message RootResponse {}
 
 message WatchStatusRequest {
+  // Optional: filter to a single session; empty streams all daemon activity.
   string session_id = 1;
-}
-
-message StatusEvent {
-  string session_id = 1;
-  string store_path = 2;
-  string stage = 3;
-  bool cached = 4;
-  google.protobuf.Timestamp timestamp = 5;
-  string error = 6;
 }
 
 message BytesMessage {

@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: MIT
+// Canonical shared types used across quenix.eval.v1 and quenix.control.v1.
+// Consolidating these avoids duplicated enums, inconsistent hash encodings,
+// and divergent progress/error messages between services.
+
+syntax = "proto3";
+
+package quenix.common.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "quenix.dev/proto/common/v1;commonv1";
+
+// ============================================================================
+// Filesystem & Store Metadata
+// ============================================================================
+
+enum FileType {
+  FILE_TYPE_UNSPECIFIED = 0;
+  FILE_TYPE_REGULAR = 1;
+  FILE_TYPE_DIRECTORY = 2;
+  FILE_TYPE_SYMLINK = 3;
+  FILE_TYPE_UNKNOWN = 4;
+}
+
+message FileMeta {
+  FileType file_type = 1;
+  uint64 size = 2;
+  bool executable = 3;
+}
+
+message StorePathInfo {
+  // Absolute store path, e.g. "/nix/store/<hash>-<name>".
+  string store_path = 1;
+  bytes nar_sha256 = 2;
+  uint64 nar_size = 3;
+  repeated string references = 4;
+  // Optional deriving store path (empty if imported/fetched directly).
+  string deriver = 5;
+  reserved 6 to 15;
+}
+
+// ============================================================================
+// Unified Cryptographic Hash Encoding
+// ============================================================================
+
+enum HashAlgo {
+  HASH_ALGO_UNSPECIFIED = 0;
+  HASH_ALGO_SHA256 = 1;
+  HASH_ALGO_SHA512 = 2;
+  HASH_ALGO_SHA1 = 3;
+  HASH_ALGO_MD5 = 4;
+  HASH_ALGO_BLAKE3 = 5;
+}
+
+// Single canonical hash representation across all fetch, import, and hash RPCs.
+message HashDigest {
+  oneof format {
+    // Raw binary digest bytes paired with `algo`.
+    bytes raw = 1;
+    // SRI or nixhash-formatted string (e.g. "sha256-...").
+    string encoded = 2;
+  }
+  HashAlgo algo = 3;
+}
+
+// ============================================================================
+// Source Location & Diagnostics
+// ============================================================================
+
+message SourceSpan {
+  // Raw path or virtual identifier (e.g. "/__corepkgs__/fetchurl.nix").
+  bytes file = 1;
+  uint32 line = 2;
+  uint32 column = 3;
+  uint32 end_line = 4;
+  uint32 end_column = 5;
+}
+
+// ============================================================================
+// Unified Progress & Status Events
+// ============================================================================
+
+enum OperationStage {
+  OPERATION_STAGE_UNSPECIFIED = 0;
+  OPERATION_STAGE_QUEUED = 1;
+  OPERATION_STAGE_WAITING_INPUTS = 2;
+  OPERATION_STAGE_FETCHING = 3;
+  OPERATION_STAGE_INGESTING = 4;
+  OPERATION_STAGE_BUILDING = 5;
+  OPERATION_STAGE_CACHED = 6;
+  OPERATION_STAGE_COMPLETED = 7;
+  OPERATION_STAGE_FAILED = 8;
+}
+
+// Single canonical event message shared by EvalBridge.RealizeStorePaths
+// and Control.WatchStatus.
+message OperationEvent {
+  string session_id = 1;
+  string store_path = 2;
+  OperationStage stage = 3;
+  bool cached = 4;
+  uint64 current = 5;
+  uint64 total = 6;
+  google.protobuf.Timestamp timestamp = 7;
+  string message = 8;
+  reserved 9 to 15;
+}
+
+message LogChunk {
+  string store_path = 1;
+  // 1 = stdout, 2 = stderr
+  uint32 stream = 2;
+  bytes data = 3;
+}

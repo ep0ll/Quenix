@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: MIT
+// Structured gRPC error detail payloads modeled after BuildKit's
+// solver/errdefs/errdefs.proto. Carried inside google.rpc.Status.details so
+// evaluators can distinguish hash mismatches, policy denials, missing outputs,
+// and build failures without fragile string parsing.
+
+syntax = "proto3";
+
+package quenix.common.v1;
+
+import "quenix/common/v1/types.proto";
+
+option go_package = "quenix.dev/proto/common/v1;commonv1";
+
+message HashMismatchError {
+  string subject = 1; // Redacted URL or path
+  HashDigest expected = 2;
+  HashDigest actual = 3;
+}
+
+message PolicyDeniedError {
+  string kind = 1;
+  string redacted_identifier = 2;
+  string rule_reason = 3;
+}
+
+message BuildFailedError {
+  string store_path = 1;
+  oneof cause {
+    int32 nonzero_exit_code = 2;
+    string missing_output = 3;
+    string other = 4;
+  }
+}
+
+message PathOutOfBoundsError {
+  bytes requested_path = 1;
+  string reason = 2;
+}

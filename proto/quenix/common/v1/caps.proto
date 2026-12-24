@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: MIT
+// Capability negotiation modeled after BuildKit's util/apicaps/pb/caps.proto.
+// Allows evaluators and daemons at different versions to negotiate optional
+// RPCs and features (e.g. server-side HashFile, FetchGit, Session tunneling)
+// without breaking public contracts.
+
+syntax = "proto3";
+
+package quenix.common.v1;
+
+option go_package = "quenix.dev/proto/common/v1;commonv1";
+
+message ApiCap {
+  // Stable dot-separated capability ID (e.g. "eval.hash_file", "fetch.git",
+  // "ingest.filtered_stream", "control.session_tunnel").
+  string id = 1;
+  bool enabled = 2;
+  bool deprecated = 3;
+  string disabled_reason = 4;
+  string disabled_reason_msg = 5;
+  string disabled_alternative = 6;
+}
+
+message ServerInfo {
+  string version = 1;
+  string store_dir = 2;
+  repeated string build_backends = 3; // e.g. "bwrap", "oci", "grpc"
+  uint32 max_concurrent_jobs = 4;
+  uint32 max_concurrent_fetches = 5;
+  repeated ApiCap capabilities = 6;
+}

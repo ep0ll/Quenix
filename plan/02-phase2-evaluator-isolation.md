@@ -2,35 +2,35 @@
 
 ## Objectives
 
-Remove **all** direct host side effects from the evaluator process by implementing `GrpcEvalIO` against `snix-eval`'s `EvalIO` trait, closing the two hidden leaks inside `snix/eval`, and decoupling glue builtins from `Rc<SnixStoreIO>`.
+Remove **all** direct host side effects from the evaluator process by implementing `GrpcEvalIO` (`snix_eval::EvalIO`) and `GrpcGlueBackend` (`snix_glue::GlueBackend`), closing the two hidden leaks inside `snix/eval`, and building a pure `quenix-eval` binary.
 
 ## Concrete Tasks
 
-1. **Close hidden leaks in `snix/eval`**:
+1. **Close hidden leaks in `snix/eval` (additive default methods only)**:
    - **`builtins.currentTime`** (`snix/eval/src/builtins/impure.rs`):
      - Currently calls `SystemTime::now()` directly.
-     - Add `fn current_time(&self) -> Option<i64>` (or `VMRequest::CurrentTime`) to `EvalIO` so the evaluator asks the daemon via `EvalBridge.GetCurrentTime` (and returns the session-pinned value in pure mode).
+     - Add `fn current_time(&self) -> Option<i64> { None }` to `EvalIO`; `GrpcEvalIO` returns the cached `current_time_unix` from `CreateSessionResponse`.
    - **`VMRequest::GetSpanPos`** (`snix/eval/src/vm/generators.rs`):
      - Currently calls `std::fs::canonicalize(file.name())` directly.
-     - Add `fn canonicalize(&self, path: &Path) -> io::Result<PathBuf>` to `EvalIO` so `builtins.unsafeGetAttrPos` delegates to `EvalBridge.CanonicalizePath`.
-2. **Build `GrpcEvalIO` crate (e.g., `quenix-eval-client`)**:
-   - Implements `snix_eval::EvalIO` by delegating to an `EvalBridgeClient<Channel>` using a dedicated Tokio handle / `block_in_place` or `current_thread` runtime bridge (matching `snix-eval`'s synchronous `EvalIO` trait boundary).
-   - For `open(&self, path)`: stream `FileChunk` frames from `EvalBridge.OpenFile` into an `io::Read` adapter (avoiding buffering giant files in RAM all at once).
-   - Maintain an evaluator-local read-only cache for `store_dir` and `current_time` (fetched once at `CreateSession`).
-3. **Decouple `snix-glue` builtins from `Rc<SnixStoreIO>`**:
-   - Currently `derivation.rs`, `fetchers.rs`, and `import.rs` all hardcode `#[builtins(state = "Rc<SnixStoreIO>")]`.
-   - Extract a trait (e.g., `GlueBackend` or `EvalStoreBridge`) implemented by:
-     - `SnixStoreIO` (keeps existing in-process behavior if desired during transition).
-     - `GrpcGlueBackend` (calls `EvalBridge` RPCs for every store/fetch/import/derivation operation).
-   - Move `parseFlakeRef` and `placeholder` out of stateful builtins into pure builtins (they do not need `SnixStoreIO` at all).
+     - Add `fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> { Ok(path.to_path_buf()) }` to `EvalIO`; `GrpcEvalIO` delegates to `EvalBridge.CanonicalizePath`.
+2. **Create `quenix-eval-client` crate**:
+   - **`GrpcEvalIO`**: implements `snix_eval::EvalIO` over `EvalBridgeClient<Channel>`, bridging synchronous `EvalIO` calls to Tokio without buffering whole files (`OpenFile` stream adapter implements `std::io::Read`).
+   - Checks `ApiCap` flags returned by `CreateSessionResponse`:
+     - Uses `EvalBridge.HashFile` when `eval.hash_file` is enabled, otherwise falls back to streaming `OpenFile` and hashing locally.
+     - Caches immutable `store_dir`, `current_time_unix`, and `drv_path → output names` metadata per session.
+   - **`GrpcGlueBackend`**: implements the new `GlueBackend` trait over `EvalBridge` for ingestion, fetching, derivation registration, and realization.
+3. **Decouple `snix-glue` builtins from concrete `Rc<SnixStoreIO>`**:
+   - Replace hardcoded `#[builtins(state = "Rc<SnixStoreIO>")]` in `derivation.rs`, `fetchers.rs`, and `import.rs` with `#[builtins(state = "Rc<dyn GlueBackend>")]` (or generic backend parameter).
+   - Provide `SnixStoreIO` (existing in-process mode) and `GrpcGlueBackend` (remote daemon mode) implementations.
+   - Move pure builtins `parseFlakeRef` and `placeholder` out of stateful glue builtins into pure builtins so they require zero backend calls.
 4. **Create the isolated `quenix-eval` binary**:
-   - Enable `snix-eval` **without** `feature = "impure"` (`StdIO` absent).
-   - Do **not** depend on `reqwest`, `walkdir`, `snix-store`, `snix-build`, or `snix-build-glue`.
-   - Keep `impure_builtins` that only route through `EvalIO` / `VMRequest` behind a feature flag (e.g., `io-builtins`) separate from `StdIO` (`stdio`).
-5. **Handle `NIX_PATH` resolution purely via `EvalIO`**:
-   - Verify `nix_search_path.rs` only calls `path_exists` on `EvalIO` (no direct `std::fs` calls) so `<nixpkgs>` lookups go through `EvalBridge.PathExists`.
+   - Depend on `snix-eval` **without** `feature = "impure"` (`StdIO` excluded at compile time; I/O builtins that only yield `VMRequest` sit under a separate `io-builtins` feature).
+   - Depend on `quenix-proto` and `quenix-eval-client` only — **no** `reqwest`, `walkdir`, `snix-store`, `snix-build`, or `snix-build-glue`.
+5. **Verify `NIX_PATH` resolution**:
+   - Confirm `snix/eval/src/nix_search_path.rs` uses only `EvalIO::path_exists` (zero direct `std::fs` calls).
 
 ## Verification
 
-- Run `snix-eval`'s language test suite (`nix-lang-test-suite`) against `quenix-eval` talking to `quenixd` over a Unix socket.
-- Inspect `Cargo.toml` dependency graph (`cargo tree -p quenix-eval`) to confirm zero dependencies on `reqwest`, `walkdir`, `snix-store`, `snix-build`, `snix-build-glue`.
+- Run `snix-eval`'s `nix-lang-test-suite` via `quenix-eval` connected to `quenixd` over a Unix socket.
+- Run `cargo tree -p quenix-eval` and assert zero dependencies on `reqwest`, `walkdir`, `snix-store`, `snix-build`, and `snix-build-glue`.
+- Verify `HashFile` fallback works cleanly when `eval.hash_file` capability is disabled on the daemon.
