@@ -1,0 +1,19 @@
+version: v1
+# Mirrors snix/buf.gen.yaml while also declaring Rust (prost/tonic) codegen.
+# Note: in Cargo/Nix builds, `crates/quenix-proto/build.rs` runs
+# `tonic_prost_build` directly (matching snix/castore, snix/store, snix/build).
+plugins:
+  - name: prost
+    out: ../crates/quenix-proto/src/gen
+    opt:
+      - bytes=.
+  - name: tonic
+    out: ../crates/quenix-proto/src/gen
+    opt:
+      - compile_well_known_types=false
+  - name: go
+    out: ./gen/go
+    opt: paths=source_relative
+  - name: go-grpc
+    out: ./gen/go
+    opt: paths=source_relative

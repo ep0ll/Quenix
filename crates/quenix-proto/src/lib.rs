@@ -1,6 +1,11 @@
 //! Generated protobuf & gRPC definitions for Quenix.
 //!
 //! Wire types only — zero filesystem, network, or store logic lives here.
+//! Mirrors `snix-build` / `snix-store` / `snix-castore` proto crate conventions.
+
+/// Compiled protobuf `FileDescriptorSet` for gRPC reflection (`tonic-reflection`).
+pub const FILE_DESCRIPTOR_SET: &[u8] =
+    tonic::include_file_descriptor_set!("quenix.v1");
 
 pub mod common {
     pub mod v1 {
