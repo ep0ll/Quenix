@@ -5,20 +5,32 @@
 
 #[allow(clippy::all, dead_code, unused_imports, unused_variables)]
 pub mod common {
-    #[path = "../../../../proto/gen/rust/quenix/common/v1/quenix.common.v1.rs"]
-    pub mod v1;
+    pub mod v1 {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../proto/gen/rust/quenix/common/v1/quenix.common.v1.rs"
+        ));
+    }
 }
 
 #[allow(clippy::all, dead_code, unused_imports, unused_variables)]
 pub mod eval {
-    #[path = "../../../../proto/gen/rust/quenix/eval/v1/quenix.eval.v1.rs"]
-    pub mod v1;
+    pub mod v1 {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../proto/gen/rust/quenix/eval/v1/quenix.eval.v1.rs"
+        ));
+    }
 }
 
 #[allow(clippy::all, dead_code, unused_imports, unused_variables)]
 pub mod control {
-    #[path = "../../../../proto/gen/rust/quenix/control/v1/quenix.control.v1.rs"]
-    pub mod v1;
+    pub mod v1 {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../proto/gen/rust/quenix/control/v1/quenix.control.v1.rs"
+        ));
+    }
 }
 
 /// Stable capability identifier constants (modeled on BuildKit apicaps).

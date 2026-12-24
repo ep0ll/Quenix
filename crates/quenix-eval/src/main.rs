@@ -90,22 +90,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let io_for_eval = eval_io.clone();
-    let eval_result = tokio::task::spawn_blocking(move || evaluate_nix(io_for_eval, code, location))
-        .await?;
+    // `snix_eval::EvaluationResult` is `!Send` (uses `Rc`), so format the output
+    // inside the blocking thread and return plain `Send` strings.
+    let (rendered_value, errors, warnings) = tokio::task::spawn_blocking(move || {
+        let eval_result = evaluate_nix(io_for_eval, code, location);
+        let warnings: Vec<String> = eval_result
+            .warnings
+            .iter()
+            .map(|w| format!("{w:?}"))
+            .collect();
+        let errors: Vec<String> = eval_result
+            .errors
+            .iter()
+            .map(|e| e.to_string())
+            .collect();
+        let value = eval_result.value.map(|v| v.to_string());
+        (value, errors, warnings)
+    })
+    .await?;
 
-    for warning in &eval_result.warnings {
-        eprintln!("warning: {warning:?}");
+    for warning in &warnings {
+        eprintln!("warning: {warning}");
     }
 
-    if !eval_result.errors.is_empty() {
-        for err in &eval_result.errors {
+    if !errors.is_empty() {
+        for err in &errors {
             eprintln!("error: {err}");
         }
         let _ = client.close_session(CloseSessionRequest { session_id }).await;
         std::process::exit(1);
     }
 
-    if let Some(value) = eval_result.value {
+    if let Some(value) = rendered_value {
         println!("{value}");
     }
 
