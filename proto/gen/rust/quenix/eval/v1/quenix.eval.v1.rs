@@ -275,7 +275,7 @@ pub struct FetchSourceRequest {
     /// If false, fetch and persist immediately.
     #[prost(bool, tag="3")]
     pub allow_lazy: bool,
-    #[prost(oneof="fetch_source_request::Source", tags="10, 11, 12, 13, 14")]
+    #[prost(oneof="fetch_source_request::Source", tags="10, 11, 12, 13, 14, 15")]
     pub source: ::core::option::Option<fetch_source_request::Source>,
 }
 /// Nested message and enum types in `FetchSourceRequest`.
@@ -292,6 +292,8 @@ pub mod fetch_source_request {
         Executable(super::ExecutableFetch),
         #[prost(message, tag="14")]
         Git(super::GitFetch),
+        #[prost(message, tag="15")]
+        Mercurial(super::MercurialFetch),
     }
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -337,6 +339,15 @@ pub struct GitFetch {
     #[prost(bool, tag="6")]
     pub shallow: bool,
     #[prost(message, optional, tag="7")]
+    pub expected_nar_hash: ::core::option::Option<super::super::common::v1::HashDigest>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MercurialFetch {
+    #[prost(string, tag="1")]
+    pub url: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub rev: ::prost::alloc::string::String,
+    #[prost(message, optional, tag="3")]
     pub expected_nar_hash: ::core::option::Option<super::super::common::v1::HashDigest>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]

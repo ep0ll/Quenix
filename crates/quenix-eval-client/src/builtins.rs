@@ -50,8 +50,181 @@ pub fn quenix_builtins(backend: GrpcGlueBackend) -> Vec<(&'static str, Value)> {
     let drv_cache = Rc::new(RefCell::new(LocalDrvCache::default()));
     let current_time = backend.eval_io().current_time_unix();
 
-    let mut out = Vec::with_capacity(18);
+    let mut out = Vec::with_capacity(25);
     out.push(("currentTime", Value::Integer(current_time)));
+
+    // `builtins.nixPath`: list of `{ path; prefix; }` attrsets parsed from session NIX_PATH.
+    out.push(("nixPath", parse_nix_path_value(backend.eval_io().nix_path())));
+
+    // Override `snix_eval`'s placeholder `addErrorContext` so it does not emit
+    // `WarningKind::NotImplemented("builtins.addErrorContext")`. Both arguments
+    // are intentionally left lazy (not forced), matching Nix semantics.
+    out.push((
+        "addErrorContext",
+        Value::Builtin(Builtin::new("addErrorContext", None, 2, |mut args| {
+            Gen::new(move |_co| {
+                generators::pin_generator(async move {
+                    let val = args.pop().unwrap();
+                    let _context = args.pop().unwrap();
+                    Ok(val)
+                })
+            })
+        })),
+    ));
+
+    // `builtins.traceVerbose`: lazy no-op returning the second argument.
+    out.push((
+        "traceVerbose",
+        Value::Builtin(Builtin::new("traceVerbose", None, 2, |mut args| {
+            Gen::new(move |_co| {
+                generators::pin_generator(async move {
+                    let val = args.pop().unwrap();
+                    let _msg = args.pop().unwrap();
+                    Ok(val)
+                })
+            })
+        })),
+    ));
+
+    // `builtins.break`: identity function for debugger compatibility.
+    out.push((
+        "break",
+        Value::Builtin(Builtin::new("break", None, 1, |mut args| {
+            Gen::new(move |_co| generators::pin_generator(async move { Ok(args.pop().unwrap()) }))
+        })),
+    ));
+
+    // `builtins.warn`: prints warning message to stderr and returns second arg lazily.
+    out.push((
+        "warn",
+        Value::Builtin(Builtin::new("warn", None, 2, |mut args| {
+            Gen::new(move |co| {
+                generators::pin_generator(async move {
+                    let val = args.pop().unwrap();
+                    let msg = generators::request_force(&co, args.pop().unwrap()).await;
+                    let msg_str = msg.to_str()?;
+                    eprintln!("evaluation warning: {}", msg_str.to_str()?);
+                    Ok(val)
+                })
+            })
+        })),
+    ));
+
+    // `builtins.findFile`: resolves a search-path entry against a `nixPath` list via gRPC.
+    {
+        let b = Rc::clone(&backend);
+        out.push(make_builtin("findFile", 2, move |co, mut args| {
+            let b = Rc::clone(&b);
+            async move {
+                let name_val = args.pop().unwrap();
+                let nix_path_val = args.pop().unwrap();
+                let name = name_val.to_str()?.to_str()?.to_string();
+                let entries = nix_path_val.to_list()?;
+
+                for entry in entries {
+                    let entry = generators::request_force(&co, entry).await.to_attrs()?;
+                    let prefix = match entry.select("prefix") {
+                        Some(v) => generators::request_force(&co, v.clone())
+                            .await
+                            .to_str()?
+                            .to_str()?
+                            .to_string(),
+                        None => String::new(),
+                    };
+                    let path_raw = match entry.select("path") {
+                        Some(v) => generators::request_force(&co, v.clone()).await,
+                        None => continue,
+                    };
+                    let base = coerce_path_arg(&co, path_raw).await?;
+
+                    let candidate = if prefix.is_empty() {
+                        Some(base.join(&name))
+                    } else if name == prefix {
+                        Some(base)
+                    } else if let Some(rest) = name
+                        .strip_prefix(&prefix)
+                        .and_then(|s| s.strip_prefix('/'))
+                    {
+                        Some(base.join(rest))
+                    } else {
+                        None
+                    };
+
+                    if let Some(cand) = candidate
+                        && b.eval_io().path_exists(&cand).unwrap_or(false)
+                    {
+                        return Ok(Value::Path(Box::new(cand)));
+                    }
+                }
+
+                Err(ErrorKind::Abort(format!(
+                    "file '{name}' was not found in the Nix search path"
+                )))
+            }
+        }));
+    }
+
+    // `builtins.fetchMercurial`: routed through EvalBridge.FetchSource (`fetch.mercurial`).
+    {
+        let b = Rc::clone(&backend);
+        out.push(make_builtin("fetchMercurial", 1, move |co, mut args| {
+            let b = Rc::clone(&b);
+            async move {
+                let arg = args.pop().unwrap();
+                let (url, name, rev, expected_nar_hash) = match arg {
+                    Value::String(s) => (s.to_str()?.to_string(), None, String::new(), None),
+                    Value::Attrs(attrs) => {
+                        let url =
+                            generators::request_force(&co, attrs.select_required("url")?.clone())
+                                .await
+                                .to_str()?
+                                .to_str()?
+                                .to_string();
+                        let name = opt_string_attr_opt(&co, &attrs, "name").await?;
+                        let rev = opt_string_attr_opt(&co, &attrs, "rev")
+                            .await?
+                            .unwrap_or_default();
+                        let expected_nar_hash =
+                            opt_string_attr_opt(&co, &attrs, "narHash").await?.map(|h| {
+                                HashDigest {
+                                    algo: HashAlgo::Sha256 as i32,
+                                    format: Some(hash_digest::Format::Encoded(h)),
+                                }
+                            });
+                        (url, name, rev, expected_nar_hash)
+                    }
+                    other => {
+                        return Err(ErrorKind::TypeError {
+                            expected: "string or set",
+                            actual: other.type_of(),
+                        });
+                    }
+                };
+
+                let allow_lazy = expected_nar_hash.is_some();
+                let resp = b
+                    .fetch_source(
+                        name,
+                        allow_lazy,
+                        FetchSpec::Mercurial {
+                            url,
+                            rev,
+                            expected_nar_hash,
+                        },
+                    )
+                    .map_err(io_err)?;
+
+                let mut out_attrs: Vec<(NixString, Value)> = vec![(
+                    NixString::from("outPath"),
+                    store_path_string(resp.store_path),
+                )];
+                for (k, v) in resp.metadata {
+                    out_attrs.push((NixString::from(k), Value::from(v)));
+                }
+                Ok(Value::attrs(NixAttrs::from_iter(out_attrs)))
+            }
+        }));
+    }
 
     // --- Core I/O builtins (replacing snix_eval::builtins::impure_builtins) ---
     {
@@ -1089,6 +1262,23 @@ fn parse_flake_ref_pure(input: &str) -> Result<NixAttrs, ErrorKind> {
     }
 
     Ok(NixAttrs::from_iter(entries))
+}
+
+fn parse_nix_path_value(nix_path: Option<&str>) -> Value {
+    let mut items = Vec::new();
+    if let Some(raw) = nix_path {
+        for entry in raw.split(':').filter(|s| !s.is_empty()) {
+            let (prefix, path) = match entry.split_once('=') {
+                Some((p, path)) => (p, path),
+                None => ("", entry),
+            };
+            items.push(Value::attrs(NixAttrs::from_iter([
+                ("prefix", Value::from(prefix)),
+                ("path", Value::from(path)),
+            ])));
+        }
+    }
+    Value::List(snix_eval::NixList::from(items))
 }
 
 

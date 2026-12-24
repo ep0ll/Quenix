@@ -38,6 +38,7 @@ pub mod caps {
     pub const EVAL_HASH_FILE: &str = "eval.hash_file";
     pub const EVAL_IFD: &str = "eval.ifd";
     pub const FETCH_GIT: &str = "fetch.git";
+    pub const FETCH_MERCURIAL: &str = "fetch.mercurial";
     pub const FETCH_LAZY: &str = "fetch.lazy";
     pub const INGEST_FILTERED_STREAM: &str = "ingest.filtered_stream";
     pub const CONTROL_SESSION_TUNNEL: &str = "control.session_tunnel";

@@ -144,6 +144,14 @@ impl QuenixService {
                 disabled_alternative: String::new(),
             },
             ApiCap {
+                id: caps::FETCH_MERCURIAL.to_string(),
+                enabled: true,
+                deprecated: false,
+                disabled_reason: String::new(),
+                disabled_reason_msg: String::new(),
+                disabled_alternative: String::new(),
+            },
+            ApiCap {
                 id: caps::CONTROL_SESSION_TUNNEL.to_string(),
                 enabled: true,
                 deprecated: false,
@@ -622,6 +630,178 @@ impl QuenixService {
             total: 1,
             timestamp: None,
             message: "git fetch completed".to_string(),
+        });
+
+        Ok(FetchSourceResponse {
+            store_path: info.store_path,
+            deferred: false,
+            metadata,
+        })
+    }
+
+    async fn fetch_mercurial(
+        &self,
+        session_id: &str,
+        name: &str,
+        hg: quenix_proto::eval::v1::MercurialFetch,
+    ) -> Result<FetchSourceResponse, Status> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| Status::invalid_argument("unknown session_id"))?;
+        let (final_url, converted) = {
+            let s = session.read();
+            match evaluate_policy(&s.source_policies, PolicyKind::Url, &hg.url) {
+                PolicyDecision::Allow => (hg.url.clone(), false),
+                PolicyDecision::Deny { reason } => {
+                    return Err(crate::errors::policy_denied(
+                        PolicyKind::Url,
+                        &hg.url,
+                        &reason,
+                    ));
+                }
+                PolicyDecision::Convert { new_identifier } => (new_identifier, true),
+            }
+        };
+
+        self.emit_event(OperationEvent {
+            session_id: session_id.to_string(),
+            store_path: name.to_string(),
+            stage: OperationStage::Fetching as i32,
+            cached: false,
+            current: 0,
+            total: 1,
+            timestamp: None,
+            message: format!("fetching hg {}", redact_url(&final_url)),
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!("quenix-hg-{}", uuid::Uuid::new_v4()));
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = CleanupDir(tmp_dir.clone());
+
+        let mut clone_cmd = tokio::process::Command::new("hg");
+        clone_cmd.arg("clone");
+        if !hg.rev.is_empty() {
+            clone_cmd.arg("--noupdate");
+        }
+        clone_cmd.arg("--").arg(&final_url).arg(&tmp_dir);
+
+        let status = clone_cmd
+            .status()
+            .await
+            .map_err(|e| Status::internal(format!("failed to invoke hg: {e}")))?;
+        if !status.success() {
+            let msg = format!(
+                "hg clone failed with status {status} for {}",
+                redact_url(&final_url)
+            );
+            self.emit_event(OperationEvent {
+                session_id: session_id.to_string(),
+                store_path: name.to_string(),
+                stage: OperationStage::Failed as i32,
+                cached: false,
+                current: 0,
+                total: 1,
+                timestamp: None,
+                message: msg.clone(),
+            });
+            return Err(Status::internal(msg));
+        }
+
+        if !hg.rev.is_empty() {
+            let upd_status = tokio::process::Command::new("hg")
+                .args(["-R", &tmp_dir.to_string_lossy(), "update", &hg.rev])
+                .status()
+                .await
+                .map_err(|e| Status::internal(format!("failed to invoke hg update: {e}")))?;
+            if !upd_status.success() {
+                let msg = format!(
+                    "hg update {} failed with status {upd_status}",
+                    hg.rev
+                );
+                self.emit_event(OperationEvent {
+                    session_id: session_id.to_string(),
+                    store_path: name.to_string(),
+                    stage: OperationStage::Failed as i32,
+                    cached: false,
+                    current: 0,
+                    total: 1,
+                    timestamp: None,
+                    message: msg.clone(),
+                });
+                return Err(Status::internal(msg));
+            }
+        }
+
+        let mut metadata = HashMap::new();
+        if converted {
+            metadata.insert("policy_converted".to_string(), "true".to_string());
+        }
+        if let Ok(out) = tokio::process::Command::new("hg")
+            .args([
+                "-R",
+                &tmp_dir.to_string_lossy(),
+                "log",
+                "-r",
+                ".",
+                "--template",
+                "{node}\\n{rev}\\n{branch}\\n",
+            ])
+            .output()
+            .await
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut lines = text.lines();
+            if let Some(rev) = lines.next() {
+                let rev = rev.trim();
+                metadata.insert("rev".to_string(), rev.to_string());
+                if rev.len() >= 12 {
+                    metadata.insert("shortRev".to_string(), rev[..12].to_string());
+                }
+            }
+            if let Some(rev_count) = lines.next() {
+                metadata.insert("revCount".to_string(), rev_count.trim().to_string());
+            }
+            if let Some(branch) = lines.next() {
+                metadata.insert("branch".to_string(), branch.trim().to_string());
+            }
+        }
+
+        // Remove `.hg` before ingesting into castore (matches Nix fetchMercurial semantics).
+        let dot_hg = tmp_dir.join(".hg");
+        if dot_hg.exists() {
+            let _ = std::fs::remove_dir_all(&dot_hg);
+        }
+
+        let services = self.sessions.services();
+        let node = ingest_path(
+            services.blob_engine.clone(),
+            services.directory_service.clone(),
+            &tmp_dir,
+            None::<&ReferenceScanner<Vec<u8>>>,
+        )
+        .await
+        .map_err(|e| Status::internal(format!("failed to ingest mercurial tree: {e}")))?;
+
+        let info = self
+            .persist_node_as_ca(name, node, hg.expected_nar_hash.as_ref())
+            .await?;
+
+        self.emit_event(OperationEvent {
+            session_id: session_id.to_string(),
+            store_path: info.store_path.clone(),
+            stage: OperationStage::Completed as i32,
+            cached: false,
+            current: 1,
+            total: 1,
+            timestamp: None,
+            message: "mercurial fetch completed".to_string(),
         });
 
         Ok(FetchSourceResponse {
@@ -1405,6 +1585,11 @@ impl EvalBridge for QuenixService {
             Some(fetch_source_request::Source::Git(g)) => {
                 return Ok(Response::new(
                     self.fetch_git(&r.session_id, &name_str, g).await?,
+                ));
+            }
+            Some(fetch_source_request::Source::Mercurial(hg)) => {
+                return Ok(Response::new(
+                    self.fetch_mercurial(&r.session_id, &name_str, hg).await?,
                 ));
             }
             None => return Err(Status::invalid_argument("missing fetch source")),

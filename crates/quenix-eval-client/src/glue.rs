@@ -15,8 +15,8 @@ use quenix_proto::common::v1::{
 };
 use quenix_proto::eval::v1::{
     EmitWarningRequest, ExecutableFetch, FetchSourceRequest, FetchSourceResponse,
-    FilterDecision, FilteredIngestClientMessage, GitFetch, ImportPathRequest, NarFetch,
-    RealizeStorePathsRequest, RegisterDerivationRequest, RegisterDerivationResponse,
+    FilterDecision, FilteredIngestClientMessage, GitFetch, ImportPathRequest, MercurialFetch,
+    NarFetch, RealizeStorePathsRequest, RegisterDerivationRequest, RegisterDerivationResponse,
     StartFilteredIngest, TarballFetch, UrlFetch, WriteTextToStoreRequest,
     fetch_source_request, filtered_ingest_client_message, filtered_ingest_server_message,
     realize_update,
@@ -55,6 +55,11 @@ pub enum FetchSpec {
         submodules: bool,
         all_refs: bool,
         shallow: bool,
+        expected_nar_hash: Option<HashDigest>,
+    },
+    Mercurial {
+        url: String,
+        rev: String,
         expected_nar_hash: Option<HashDigest>,
     },
 }
@@ -375,6 +380,23 @@ impl GlueBackend for GrpcGlueBackend {
                     submodules,
                     all_refs,
                     shallow,
+                    expected_nar_hash,
+                })
+            }
+            FetchSpec::Mercurial {
+                url,
+                rev,
+                expected_nar_hash,
+            } => {
+                if !self.io.has_cap(caps::FETCH_MERCURIAL) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "daemon does not advertise fetch.mercurial capability",
+                    ));
+                }
+                fetch_source_request::Source::Mercurial(MercurialFetch {
+                    url,
+                    rev,
                     expected_nar_hash,
                 })
             }

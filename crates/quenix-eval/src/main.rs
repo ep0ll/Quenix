@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use hyper_util::rt::TokioIo;
-use quenix_eval_client::{EvalIO, GrpcEvalIO, SessionContext, evaluate_nix};
+use quenix_eval_client::{EvalIO, GrpcEvalIO, SessionContext, evaluate_nix_with_source};
 use quenix_proto::eval::v1::eval_bridge_client::EvalBridgeClient;
 use quenix_proto::eval::v1::{CloseSessionRequest, CreateSessionRequest, PingRequest};
 use tokio::net::UnixStream;
@@ -61,6 +61,10 @@ struct Cli {
     /// Enable strict OS sandbox posture hook.
     #[arg(long)]
     strict_sandbox: bool,
+
+    /// Print evaluation warnings (formatted with source spans).
+    #[arg(long)]
+    show_warnings: bool,
 }
 
 #[tokio::main]
@@ -118,15 +122,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let io_for_eval = eval_io.clone();
+    let show_warnings = cli.show_warnings;
     // `snix_eval::EvaluationResult` is `!Send` (uses `Rc`), so format the output
     // inside the blocking thread and return plain `Send` strings.
     let (rendered_value, errors, warnings) = tokio::task::spawn_blocking(move || {
-        let eval_result = evaluate_nix(io_for_eval, code, location);
-        let warnings: Vec<String> = eval_result
-            .warnings
-            .iter()
-            .map(|w| format!("{w:?}"))
-            .collect();
+        let (eval_result, source_map) = evaluate_nix_with_source(io_for_eval, code, location);
+        let warnings: Vec<String> = if show_warnings {
+            eval_result
+                .warnings
+                .iter()
+                .map(|w| w.fancy_format_str(&source_map))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let errors: Vec<String> = eval_result
             .errors
             .iter()
@@ -138,7 +147,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await?;
 
     for warning in &warnings {
-        eprintln!("warning: {warning}");
+        eprint!("{warning}");
     }
 
     if !errors.is_empty() {

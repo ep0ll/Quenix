@@ -19,9 +19,11 @@ futures.workspace = true
 genawaiter = { version = "0.99.1", default-features = false }
 md-5.workspace = true
 parking_lot.workspace = true
+rustc-hash = "2.0.0"
 serde_json.workspace = true
 sha1.workspace = true
 sha2.workspace = true
+smol_str = "0.2.2"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
 tokio-stream.workspace = true

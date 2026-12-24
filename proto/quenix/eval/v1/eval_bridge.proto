@@ -268,8 +268,9 @@ message FetchSourceRequest {
     NarFetch nar = 12;
     ExecutableFetch executable = 13;
     GitFetch git = 14;
+    MercurialFetch mercurial = 15;
   }
-  reserved 15 to 25;
+  reserved 16 to 25;
 }
 
 message UrlFetch {
@@ -301,6 +302,13 @@ message GitFetch {
   bool shallow = 6;
   quenix.common.v1.HashDigest expected_nar_hash = 7;
   reserved 8 to 15;
+}
+
+message MercurialFetch {
+  string url = 1;
+  string rev = 2;
+  quenix.common.v1.HashDigest expected_nar_hash = 3;
+  reserved 4 to 10;
 }
 
 message FetchSourceResponse {
