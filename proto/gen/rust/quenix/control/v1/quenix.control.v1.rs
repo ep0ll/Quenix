@@ -71,5 +71,111 @@ pub struct BytesMessage {
     #[prost(bytes="bytes", tag="1")]
     pub data: ::prost::bytes::Bytes,
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ValidPathInfo {
+    #[prost(string, tag="1")]
+    pub store_path: ::prost::alloc::string::String,
+    #[prost(bytes="bytes", tag="2")]
+    pub nar_sha256: ::prost::bytes::Bytes,
+    #[prost(uint64, tag="3")]
+    pub nar_size: u64,
+    #[prost(string, repeated, tag="4")]
+    pub references: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, tag="5")]
+    pub deriver: ::prost::alloc::string::String,
+    #[prost(string, repeated, tag="6")]
+    pub signatures: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, tag="7")]
+    pub ca: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct QueryPathInfoRequest {
+    #[prost(string, tag="1")]
+    pub store_path: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct QueryPathFromHashPartRequest {
+    #[prost(string, tag="1")]
+    pub hash_part: ::prost::alloc::string::String,
+    #[prost(bytes="bytes", tag="2")]
+    pub raw_digest: ::prost::bytes::Bytes,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct QueryPathInfoResponse {
+    #[prost(bool, tag="1")]
+    pub found: bool,
+    #[prost(message, optional, tag="2")]
+    pub info: ::core::option::Option<ValidPathInfo>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AddToStoreNarHeader {
+    #[prost(message, optional, tag="1")]
+    pub info: ::core::option::Option<ValidPathInfo>,
+    #[prost(bool, tag="2")]
+    pub repair: bool,
+    #[prost(bool, tag="3")]
+    pub dont_check_sigs: bool,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AddToStoreNarRequest {
+    #[prost(oneof="add_to_store_nar_request::Kind", tags="1, 2")]
+    pub kind: ::core::option::Option<add_to_store_nar_request::Kind>,
+}
+/// Nested message and enum types in `AddToStoreNarRequest`.
+pub mod add_to_store_nar_request {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Kind {
+        #[prost(message, tag="1")]
+        Header(super::AddToStoreNarHeader),
+        #[prost(bytes, tag="2")]
+        Chunk(::prost::bytes::Bytes),
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AddToStoreNarResponse {
+    #[prost(string, tag="1")]
+    pub store_path: ::prost::alloc::string::String,
+    #[prost(bytes="bytes", tag="2")]
+    pub nar_sha256: ::prost::bytes::Bytes,
+    #[prost(uint64, tag="3")]
+    pub nar_size: u64,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct NarFromPathRequest {
+    #[prost(string, tag="1")]
+    pub store_path: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct QueryMissingRequest {
+    #[prost(string, tag="1")]
+    pub session_id: ::prost::alloc::string::String,
+    #[prost(string, repeated, tag="2")]
+    pub store_paths: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct QueryMissingResponse {
+    #[prost(string, repeated, tag="1")]
+    pub will_build: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag="2")]
+    pub will_substitute: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag="3")]
+    pub unknown: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(uint64, tag="4")]
+    pub download_size: u64,
+    #[prost(uint64, tag="5")]
+    pub nar_size: u64,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct QueryDerivationOutputMapRequest {
+    #[prost(string, tag="1")]
+    pub session_id: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub drv_path: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct QueryDerivationOutputMapResponse {
+    #[prost(map="string, string", tag="1")]
+    pub outputs: ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
+}
 include!("quenix.control.v1.tonic.rs");
 // @@protoc_insertion_point(module)

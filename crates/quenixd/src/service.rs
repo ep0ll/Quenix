@@ -12,12 +12,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use futures::StreamExt;
+use nix_compat::narinfo::Signature;
+use nix_compat::nixbase32;
 use nix_compat::nixhash::{CAHash, CAHashMode, NixHash};
 use nix_compat::store_path::{
     STORE_DIR, StorePath, StorePathName, build_ca_path, build_text_path_from_content_digest,
 };
 use snix_castore::directoryservice::traversal::descend_to;
 use snix_store::import::import_path_as_nar_ca;
+use snix_store::nar::{Reader as NarReader, ingest_nar_and_hash};
 use quenix_proto::caps;
 use quenix_proto::common::v1::{
     ApiCap, FileMeta, FileType as ProtoFileType, HashAlgo, HashDigest, OperationEvent,
@@ -25,8 +28,12 @@ use quenix_proto::common::v1::{
 };
 use quenix_proto::control::v1::control_server::Control;
 use quenix_proto::control::v1::{
-    BytesMessage, DiskUsageRequest, DiskUsageResponse, IndirectRootRequest, InfoRequest,
-    InfoResponse, PruneRequest, RootRequest, RootResponse, UsageRecord, WatchStatusRequest,
+    AddToStoreNarRequest, AddToStoreNarResponse, BytesMessage, DiskUsageRequest,
+    DiskUsageResponse, IndirectRootRequest, InfoRequest, InfoResponse, NarFromPathRequest,
+    PruneRequest, QueryDerivationOutputMapRequest, QueryDerivationOutputMapResponse,
+    QueryMissingRequest, QueryMissingResponse, QueryPathFromHashPartRequest,
+    QueryPathInfoRequest, QueryPathInfoResponse, RootRequest, RootResponse, UsageRecord,
+    ValidPathInfo, WatchStatusRequest, add_to_store_nar_request,
 };
 use quenix_proto::eval::v1::eval_bridge_server::EvalBridge;
 use quenix_proto::eval::v1::{
@@ -1889,6 +1896,443 @@ impl Control for QuenixService {
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
 
+    async fn query_path_info(
+        &self,
+        req: Request<QueryPathInfoRequest>,
+    ) -> Result<Response<QueryPathInfoResponse>, Status> {
+        let raw_path = req.into_inner().store_path;
+        let Some((sp, tail)) = self.parse_store_path(&raw_path) else {
+            return Err(Status::invalid_argument(format!(
+                "invalid store path '{raw_path}'"
+            )));
+        };
+        if !tail.as_os_str().is_empty() {
+            return Err(Status::invalid_argument(format!(
+                "store path must not include a subpath: '{raw_path}'"
+            )));
+        }
+
+        let path_info = self
+            .sessions
+            .services()
+            .path_info_service
+            .get(*sp.digest())
+            .await
+            .map_err(|e| Status::internal(format!("path_info lookup failed: {e}")))?;
+
+        match path_info {
+            Some(info) if info.store_path.name() == sp.name() => {
+                Ok(Response::new(QueryPathInfoResponse {
+                    found: true,
+                    info: Some(path_info_to_valid_proto(info)),
+                }))
+            }
+            _ => Ok(Response::new(QueryPathInfoResponse {
+                found: false,
+                info: None,
+            })),
+        }
+    }
+
+    async fn query_path_from_hash_part(
+        &self,
+        req: Request<QueryPathFromHashPartRequest>,
+    ) -> Result<Response<QueryPathInfoResponse>, Status> {
+        let r = req.into_inner();
+        let digest: [u8; 20] = if !r.raw_digest.is_empty() {
+            r.raw_digest
+                .as_ref()
+                .try_into()
+                .map_err(|_| Status::invalid_argument("raw_digest must be 20 bytes"))?
+        } else if !r.hash_part.is_empty() {
+            nixbase32::decode_fixed(&r.hash_part).map_err(|e| {
+                Status::invalid_argument(format!("invalid nixbase32 hash_part: {e}"))
+            })?
+        } else {
+            return Err(Status::invalid_argument(
+                "either hash_part or raw_digest must be provided",
+            ));
+        };
+
+        let path_info = self
+            .sessions
+            .services()
+            .path_info_service
+            .get(digest)
+            .await
+            .map_err(|e| Status::internal(format!("path_info lookup failed: {e}")))?;
+
+        match path_info {
+            Some(info) => Ok(Response::new(QueryPathInfoResponse {
+                found: true,
+                info: Some(path_info_to_valid_proto(info)),
+            })),
+            None => Ok(Response::new(QueryPathInfoResponse {
+                found: false,
+                info: None,
+            })),
+        }
+    }
+
+    async fn add_to_store_nar(
+        &self,
+        req: Request<Streaming<AddToStoreNarRequest>>,
+    ) -> Result<Response<AddToStoreNarResponse>, Status> {
+        let mut in_stream = req.into_inner();
+        let first = in_stream
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("expected AddToStoreNarHeader"))?;
+        let header = match first.kind {
+            Some(add_to_store_nar_request::Kind::Header(h)) => h,
+            _ => {
+                return Err(Status::invalid_argument(
+                    "first message must be AddToStoreNarHeader",
+                ));
+            }
+        };
+        let info = header
+            .info
+            .ok_or_else(|| Status::invalid_argument("AddToStoreNarHeader missing info"))?;
+
+        let (store_path, tail) = self
+            .parse_store_path(&info.store_path)
+            .ok_or_else(|| {
+                Status::invalid_argument(format!("invalid store path '{}'", info.store_path))
+            })?;
+        if !tail.as_os_str().is_empty() {
+            return Err(Status::invalid_argument(format!(
+                "store path must not include a subpath: '{}'",
+                info.store_path
+            )));
+        }
+
+        let expected_nar_sha256: [u8; 32] = info
+            .nar_sha256
+            .as_ref()
+            .try_into()
+            .map_err(|_| Status::invalid_argument("nar_sha256 must be 32 bytes"))?;
+
+        let mut references = Vec::with_capacity(info.references.len());
+        for ref_str in &info.references {
+            let (ref_sp, ref_tail) = self.parse_store_path(ref_str).ok_or_else(|| {
+                Status::invalid_argument(format!("invalid reference store path '{ref_str}'"))
+            })?;
+            if !ref_tail.as_os_str().is_empty() {
+                return Err(Status::invalid_argument(format!(
+                    "reference store path must not include a subpath: '{ref_str}'"
+                )));
+            }
+            references.push(ref_sp);
+        }
+
+        let deriver = if info.deriver.is_empty() {
+            None
+        } else {
+            let (drv_sp, drv_tail) = self.parse_store_path(&info.deriver).ok_or_else(|| {
+                Status::invalid_argument(format!("invalid deriver store path '{}'", info.deriver))
+            })?;
+            if !drv_tail.as_os_str().is_empty() {
+                return Err(Status::invalid_argument(format!(
+                    "deriver store path must not include a subpath: '{}'",
+                    info.deriver
+                )));
+            }
+            Some(drv_sp)
+        };
+
+        let mut signatures = Vec::with_capacity(info.signatures.len());
+        for sig_str in &info.signatures {
+            let sig = Signature::<String>::parse(sig_str).map_err(|e| {
+                Status::invalid_argument(format!("invalid signature '{sig_str}': {e}"))
+            })?;
+            signatures.push(sig);
+        }
+
+        let ca = if info.ca.is_empty() {
+            None
+        } else {
+            Some(CAHash::from_nix_hex_str(&info.ca).ok_or_else(|| {
+                Status::invalid_argument(format!("invalid CA hash '{}'", info.ca))
+            })?)
+        };
+
+        // Stream incoming NAR chunks directly into `ingest_nar_and_hash` via a duplex pipe.
+        let (mut pipe_writer, mut pipe_reader) = tokio::io::duplex(64 * 1024);
+        let pump_handle = tokio::spawn(async move {
+            while let Some(msg) = in_stream.message().await? {
+                match msg.kind {
+                    Some(add_to_store_nar_request::Kind::Chunk(data)) => {
+                        pipe_writer
+                            .write_all(&data)
+                            .await
+                            .map_err(|e| Status::internal(format!("NAR pipe write failed: {e}")))?;
+                    }
+                    Some(add_to_store_nar_request::Kind::Header(_)) => {
+                        return Err(Status::invalid_argument(
+                            "unexpected duplicate AddToStoreNarHeader in stream",
+                        ));
+                    }
+                    None => {}
+                }
+            }
+            pipe_writer
+                .shutdown()
+                .await
+                .map_err(|e| Status::internal(format!("NAR pipe close failed: {e}")))?;
+            Ok::<(), Status>(())
+        });
+
+        let services = self.sessions.services();
+        let ingest_res = ingest_nar_and_hash(
+            services.blob_engine.clone(),
+            &services.directory_service,
+            &mut pipe_reader,
+            &ca,
+        )
+        .await;
+
+        let pump_res = pump_handle
+            .await
+            .map_err(|e| Status::internal(format!("NAR stream task panicked: {e}")))?;
+        pump_res?;
+
+        let (root_node, nar_sha256, nar_size) = ingest_res
+            .map_err(|e| Status::invalid_argument(format!("NAR ingestion failed: {e}")))?;
+
+        if nar_size != info.nar_size || nar_sha256 != expected_nar_sha256 {
+            tracing::warn!(
+                store_path = %store_path,
+                nar_size.expected = info.nar_size,
+                nar_size.actual = nar_size,
+                nar_hash.expected = %nixbase32::encode(&expected_nar_sha256),
+                nar_hash.actual = %nixbase32::encode(&nar_sha256),
+                "add_to_store_nar hash/size mismatch"
+            );
+            return Err(crate::errors::hash_mismatch(
+                &store_path.to_absolute_path(),
+                Some(nix_hash_to_proto(&NixHash::Sha256(expected_nar_sha256))),
+                Some(nix_hash_to_proto(&NixHash::Sha256(nar_sha256))),
+            ));
+        }
+
+        if let Some(cahash) = &ca {
+            let actual_path = build_ca_path(
+                store_path.name(),
+                cahash.mode() == CAHashMode::Nar,
+                &cahash.hash(),
+                references.iter().map(|p| p.as_ref()),
+                false,
+            );
+            if actual_path != store_path.as_ref() {
+                return Err(Status::invalid_argument(format!(
+                    "CA store path mismatch: expected {}, computed {}",
+                    store_path, actual_path
+                )));
+            }
+        }
+
+        let store_path_abs = store_path.to_absolute_path();
+        let path_info = PathInfo {
+            store_path,
+            node: root_node,
+            references,
+            nar_size,
+            nar_sha256,
+            signatures,
+            deriver,
+            ca,
+        };
+        services
+            .path_info_service
+            .put(path_info)
+            .await
+            .map_err(|e| Status::internal(format!("failed to persist PathInfo: {e}")))?;
+
+        Ok(Response::new(AddToStoreNarResponse {
+            store_path: store_path_abs,
+            nar_sha256: Bytes::copy_from_slice(&nar_sha256),
+            nar_size,
+        }))
+    }
+
+    type NarFromPathStream = BoxStream<BytesMessage>;
+
+    async fn nar_from_path(
+        &self,
+        req: Request<NarFromPathRequest>,
+    ) -> Result<Response<Self::NarFromPathStream>, Status> {
+        let raw_path = req.into_inner().store_path;
+        let Some((sp, tail)) = self.parse_store_path(&raw_path) else {
+            return Err(Status::invalid_argument(format!(
+                "invalid store path '{raw_path}'"
+            )));
+        };
+        if !tail.as_os_str().is_empty() {
+            return Err(Status::invalid_argument(format!(
+                "store path must not include a subpath: '{raw_path}'"
+            )));
+        }
+
+        let services = self.sessions.services();
+        let path_info = services
+            .path_info_service
+            .get(*sp.digest())
+            .await
+            .map_err(|e| Status::internal(format!("path_info lookup failed: {e}")))?
+            .filter(|info| info.store_path.name() == sp.name())
+            .ok_or_else(|| Status::not_found(format!("unknown store path: {raw_path}")))?;
+
+        let blob_engine = services.blob_engine.clone();
+        let directory_service = services.directory_service.clone();
+        let (tx, rx) = mpsc::channel(8);
+
+        tokio::spawn(async move {
+            let mut reader = match NarReader::new(&path_info.node, blob_engine, directory_service)
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = tx
+                        .send(Err(Status::internal(format!("failed to open NAR reader: {e}"))))
+                        .await;
+                    return;
+                }
+            };
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match reader.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx
+                            .send(Ok(BytesMessage {
+                                data: Bytes::copy_from_slice(&buf[..n]),
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx
+                            .send(Err(Status::internal(format!("NAR read failed: {e}"))))
+                            .await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    async fn query_missing(
+        &self,
+        req: Request<QueryMissingRequest>,
+    ) -> Result<Response<QueryMissingResponse>, Status> {
+        let r = req.into_inner();
+        let scheduler = self.session_scheduler(&r.session_id)?;
+        let services = self.sessions.services();
+
+        let mut will_build = Vec::new();
+        let will_substitute = Vec::new();
+        let mut unknown = Vec::new();
+
+        for raw_path in r.store_paths {
+            let Some((sp, _)) = self.parse_store_path(&raw_path) else {
+                unknown.push(raw_path);
+                continue;
+            };
+
+            let exists = services
+                .path_info_service
+                .has(*sp.digest())
+                .await
+                .map_err(|e| Status::internal(format!("path_info lookup failed: {e}")))?;
+            if exists {
+                continue;
+            }
+
+            let known = {
+                let kp = scheduler.known_paths.read();
+                kp.get_drv_by_drvpath(&sp.as_ref()).is_some()
+                    || kp.get_drv_path_for_output_path(&sp.as_ref()).is_some()
+                    || kp.get_fetch_for_output_path(&sp.as_ref()).is_some()
+            };
+            if known {
+                will_build.push(sp.to_absolute_path());
+            } else {
+                unknown.push(raw_path);
+            }
+        }
+
+        Ok(Response::new(QueryMissingResponse {
+            will_build,
+            will_substitute,
+            unknown,
+            download_size: 0,
+            nar_size: 0,
+        }))
+    }
+
+    async fn query_derivation_output_map(
+        &self,
+        req: Request<QueryDerivationOutputMapRequest>,
+    ) -> Result<Response<QueryDerivationOutputMapResponse>, Status> {
+        let r = req.into_inner();
+        let session = self
+            .sessions
+            .get(&r.session_id)
+            .ok_or_else(|| Status::invalid_argument(format!("unknown session_id: {}", r.session_id)))?;
+        let Some((sp, tail)) = self.parse_store_path(&r.drv_path) else {
+            return Err(Status::invalid_argument(format!(
+                "invalid derivation path '{}'",
+                r.drv_path
+            )));
+        };
+        if !tail.as_os_str().is_empty() {
+            return Err(Status::invalid_argument(format!(
+                "derivation path must not include a subpath: '{}'",
+                r.drv_path
+            )));
+        }
+
+        let (scheduler, raw_drv) = {
+            let s = session.read();
+            (
+                s.scheduler.clone(),
+                s.known_derivations.get(&r.drv_path).cloned(),
+            )
+        };
+
+        let mut outputs = HashMap::new();
+        {
+            let kp = scheduler.known_paths.read();
+            if let Some(drv) = kp.get_drv_by_drvpath(&sp.as_ref()) {
+                for (name, out_sp) in drv.outputs().iter() {
+                    outputs.insert(name.to_string(), out_sp.to_absolute_path());
+                }
+                return Ok(Response::new(QueryDerivationOutputMapResponse { outputs }));
+            }
+        }
+
+        if let Some(bytes) = raw_drv
+            && let Ok(unverified) =
+                nix_compat::derivation::UnverifiedDerivation::from_aterm_bytes(&bytes)
+        {
+            for (name, out_sp) in unverified.outputs().iter() {
+                outputs.insert(name.to_string(), out_sp.to_absolute_path());
+            }
+            return Ok(Response::new(QueryDerivationOutputMapResponse { outputs }));
+        }
+
+        Err(Status::not_found(format!(
+            "unknown derivation path: {}",
+            r.drv_path
+        )))
+    }
+
     type SessionStream = BoxStream<BytesMessage>;
 
     async fn session(
@@ -1898,6 +2342,25 @@ impl Control for QuenixService {
         Err(Status::unimplemented(
             "control.session_tunnel is planned for phase 4",
         ))
+    }
+}
+
+fn path_info_to_valid_proto(info: PathInfo) -> ValidPathInfo {
+    ValidPathInfo {
+        store_path: info.store_path.to_absolute_path(),
+        nar_sha256: Bytes::copy_from_slice(&info.nar_sha256),
+        nar_size: info.nar_size,
+        references: info
+            .references
+            .iter()
+            .map(|p| p.to_absolute_path())
+            .collect(),
+        deriver: info
+            .deriver
+            .map(|d| d.to_absolute_path())
+            .unwrap_or_default(),
+        signatures: info.signatures.iter().map(ToString::to_string).collect(),
+        ca: info.ca.map(|c| c.to_string()).unwrap_or_default(),
     }
 }
 

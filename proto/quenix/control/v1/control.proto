@@ -19,6 +19,13 @@ service Control {
   rpc AddTempRoot(RootRequest) returns (RootResponse);
   rpc AddIndirectRoot(IndirectRootRequest) returns (RootResponse);
   rpc WatchStatus(WatchStatusRequest) returns (stream quenix.common.v1.OperationEvent);
+  // snix/nix-daemon parity RPCs (store path inspection, NAR transfer, and query helpers).
+  rpc QueryPathInfo(QueryPathInfoRequest) returns (QueryPathInfoResponse);
+  rpc QueryPathFromHashPart(QueryPathFromHashPartRequest) returns (QueryPathInfoResponse);
+  rpc AddToStoreNar(stream AddToStoreNarRequest) returns (AddToStoreNarResponse);
+  rpc NarFromPath(NarFromPathRequest) returns (stream BytesMessage);
+  rpc QueryMissing(QueryMissingRequest) returns (QueryMissingResponse);
+  rpc QueryDerivationOutputMap(QueryDerivationOutputMapRequest) returns (QueryDerivationOutputMapResponse);
   // Future (apicap: "control.session_tunnel"): multiplexed bidirectional tunnel
   // (fsutil/secrets/SSH) analogous to BuildKit's Control.Session.
   rpc Session(stream BytesMessage) returns (stream BytesMessage);
@@ -74,4 +81,73 @@ message WatchStatusRequest {
 
 message BytesMessage {
   bytes data = 1;
+}
+
+message ValidPathInfo {
+  string store_path = 1;
+  bytes nar_sha256 = 2;
+  uint64 nar_size = 3;
+  repeated string references = 4;
+  string deriver = 5;
+  repeated string signatures = 6;
+  string ca = 7;
+}
+
+message QueryPathInfoRequest {
+  string store_path = 1;
+}
+
+message QueryPathFromHashPartRequest {
+  string hash_part = 1;
+  bytes raw_digest = 2;
+}
+
+message QueryPathInfoResponse {
+  bool found = 1;
+  ValidPathInfo info = 2;
+}
+
+message AddToStoreNarHeader {
+  ValidPathInfo info = 1;
+  bool repair = 2;
+  bool dont_check_sigs = 3;
+}
+
+message AddToStoreNarRequest {
+  oneof kind {
+    AddToStoreNarHeader header = 1;
+    bytes chunk = 2;
+  }
+}
+
+message AddToStoreNarResponse {
+  string store_path = 1;
+  bytes nar_sha256 = 2;
+  uint64 nar_size = 3;
+}
+
+message NarFromPathRequest {
+  string store_path = 1;
+}
+
+message QueryMissingRequest {
+  string session_id = 1;
+  repeated string store_paths = 2;
+}
+
+message QueryMissingResponse {
+  repeated string will_build = 1;
+  repeated string will_substitute = 2;
+  repeated string unknown = 3;
+  uint64 download_size = 4;
+  uint64 nar_size = 5;
+}
+
+message QueryDerivationOutputMapRequest {
+  string session_id = 1;
+  string drv_path = 2;
+}
+
+message QueryDerivationOutputMapResponse {
+  map<string, string> outputs = 1;
 }
