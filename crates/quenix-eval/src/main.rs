@@ -43,7 +43,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cli = Cli::parse();
-    sandbox::enforce_sandbox(cli.strict_sandbox)?;
+    sandbox::enforce_sandbox(cli.strict_sandbox, &cli.daemon_addr)?;
 
     let mut client = EvalBridgeClient::connect(cli.daemon_addr.clone()).await?;
 

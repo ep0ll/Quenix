@@ -4,51 +4,161 @@
 //! clock, or network syscalls, the evaluator binary only needs IPC/network access
 //! to the configured `quenixd` gRPC endpoint.
 
-/// Generate a minimal macOS Seatbelt (`sandbox-exec`) profile denying all
-/// host filesystem writes/reads and permitting only IPC to the daemon socket.
+/// Escape a string for safe inclusion inside a Seatbelt SBPL double-quoted literal.
 #[cfg(target_os = "macos")]
-pub fn macos_sandbox_profile(daemon_socket: Option<&str>) -> String {
-    let ipc_rule = match daemon_socket {
-        Some(sock) => format!(
-            "(allow network-outbound (remote unix-socket (path-literal \"{sock}\")))"
-        ),
-        None => "(allow network-outbound (remote ip \"localhost:*\"))".to_string(),
+fn sbpl_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Convert a daemon gRPC endpoint URI into a minimal Seatbelt `network-outbound` rule.
+#[cfg(target_os = "macos")]
+fn seatbelt_ipc_rule(daemon_addr: &str) -> Result<String, String> {
+    if let Some(sock) = daemon_addr.strip_prefix("unix://") {
+        let escaped = sbpl_escape(sock);
+        return Ok(format!(
+            "(allow network-outbound (remote unix-socket (path-literal \"{escaped}\")))"
+        ));
+    }
+    if daemon_addr.starts_with('/') {
+        let escaped = sbpl_escape(daemon_addr);
+        return Ok(format!(
+            "(allow network-outbound (remote unix-socket (path-literal \"{escaped}\")))"
+        ));
+    }
+
+    let stripped = daemon_addr
+        .strip_prefix("http://")
+        .or_else(|| daemon_addr.strip_prefix("https://"))
+        .unwrap_or(daemon_addr);
+    let authority = stripped.split('/').next().unwrap_or(stripped);
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (h, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| format!("invalid IPv6 daemon_addr: {daemon_addr}"))?;
+        let p = tail.strip_prefix(':').unwrap_or("*");
+        (h, p)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h, p)
+    } else {
+        (authority, "*")
     };
-    format!(
+
+    if host.is_empty() {
+        return Err(format!("empty host in daemon_addr: {daemon_addr}"));
+    }
+
+    let sbpl_host = match host {
+        "127.0.0.1" | "::1" | "localhost" => "localhost",
+        other => other,
+    };
+    let escaped_host = sbpl_escape(sbpl_host);
+    let escaped_port = sbpl_escape(port);
+    Ok(format!(
+        "(allow network-outbound (remote ip \"{escaped_host}:{escaped_port}\"))"
+    ))
+}
+
+/// Generate a minimal macOS Seatbelt (`sandbox-exec`) profile denying all
+/// host filesystem reads/writes and permitting only IPC to the daemon endpoint.
+#[cfg(target_os = "macos")]
+pub fn macos_sandbox_profile(daemon_addr: &str) -> Result<String, String> {
+    let ipc_rule = seatbelt_ipc_rule(daemon_addr)?;
+    Ok(format!(
         "(version 1)\n\
          (deny default)\n\
          (allow process-exec)\n\
          (allow process-fork)\n\
          (allow signal (target self))\n\
+         (allow sysctl-read)\n\
          (allow file-read-metadata (literal \"/\"))\n\
          {ipc_rule}\n"
-    )
+    ))
 }
 
-/// Verify and describe the active sandbox posture.
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn sandbox_init(
+        profile: *const std::ffi::c_char,
+        flags: u64,
+        errorbuf: *mut *mut std::ffi::c_char,
+    ) -> std::ffi::c_int;
+    fn sandbox_free_error(errorbuf: *mut std::ffi::c_char);
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn prctl(
+        option: std::ffi::c_int,
+        arg2: std::ffi::c_ulong,
+        arg3: std::ffi::c_ulong,
+        arg4: std::ffi::c_ulong,
+        arg5: std::ffi::c_ulong,
+    ) -> std::ffi::c_int;
+}
+
+/// Apply OS-level confinement before entering the Nix VM.
 ///
-/// Platform-specific confinement (Linux Landlock/seccomp-bpf, macOS `sandbox-exec`,
-/// or Wasm component isolation) hooks in here before entering the Nix VM.
-pub fn enforce_sandbox(strict: bool) -> Result<(), String> {
-    if strict {
-        #[cfg(target_os = "macos")]
-        {
-            let profile = macos_sandbox_profile(None);
-            tracing::info!(
-                profile_len = profile.len(),
-                "strict sandbox posture active (macOS Seatbelt profile ready; EvalBridge-only I/O)"
-            );
-        }
-        #[cfg(target_os = "linux")]
-        {
-            tracing::info!(
-                "strict sandbox posture active (Linux Landlock/seccomp hook; EvalBridge-only I/O)"
-            );
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            tracing::info!("strict sandbox posture active (EvalBridge-only I/O)");
-        }
+/// Fails explicitly rather than reporting a false positive when confinement
+/// cannot be enforced on the current platform or with the given `daemon_addr`.
+pub fn enforce_sandbox(strict: bool, daemon_addr: &str) -> Result<(), String> {
+    if !strict {
+        return Ok(());
     }
-    Ok(())
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{CStr, CString};
+
+        let profile_str = macos_sandbox_profile(daemon_addr)?;
+        let c_profile = CString::new(profile_str)
+            .map_err(|e| format!("invalid NUL byte in Seatbelt profile: {e}"))?;
+        let mut errorbuf: *mut std::ffi::c_char = std::ptr::null_mut();
+        // SAFETY: `c_profile` is a valid NUL-terminated string, `flags = 0` selects
+        // a raw SBPL profile string, and `errorbuf` is freed with `sandbox_free_error`.
+        let rc = unsafe { sandbox_init(c_profile.as_ptr(), 0, &mut errorbuf) };
+        if rc != 0 {
+            let msg = if !errorbuf.is_null() {
+                let s = unsafe { CStr::from_ptr(errorbuf) }
+                    .to_string_lossy()
+                    .into_owned();
+                unsafe { sandbox_free_error(errorbuf) };
+                s
+            } else {
+                format!("sandbox_init returned {rc}")
+            };
+            return Err(format!("failed to apply macOS Seatbelt sandbox: {msg}"));
+        }
+        tracing::info!(daemon_addr = %daemon_addr, "macOS Seatbelt sandbox applied");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        const PR_SET_NO_NEW_PRIVS: std::ffi::c_int = 38;
+        let rc = unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+        if rc != 0 {
+            return Err(format!(
+                "failed to set PR_SET_NO_NEW_PRIVS (rc={rc}): {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Err(
+            "Linux PR_SET_NO_NEW_PRIVS applied, but Landlock/seccomp-bpf filesystem confinement is not yet wired; refusing to claim --strict-sandbox is fully active"
+                .to_string(),
+        )
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = daemon_addr;
+        Err("strict OS sandbox is not supported on this platform".to_string())
+    }
 }

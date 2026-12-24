@@ -6,18 +6,64 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use futures::StreamExt;
 use nix_compat::nixhash::Sha256 as NixSha256;
 use parking_lot::RwLock;
-use quenix_proto::common::v1::SourcePolicy;
+use quenix_proto::common::v1::{LogChunk, SourcePolicy};
 use quenix_proto::eval::v1::CreateSessionRequest;
-use snix_build::buildservice::BuildService;
+use snix_build::buildservice::{BuildRequest, BuildService, BuildUpdate};
 use snix_build_glue::scheduler::BuildScheduler;
 use snix_castore::blob_engine::BlobEngine;
 use snix_castore::directoryservice::DirectoryService;
 use snix_store::nar::NarCalculationService;
 use snix_store::pathinfoservice::PathInfoService;
+use tokio::sync::broadcast;
 use url::Url;
 use uuid::Uuid;
+
+/// Wraps an upstream [`BuildService`] to tee live `stdout`/`stderr` chunks into a
+/// per-session broadcast channel without modifying read-only `snix-build-glue`.
+struct LoggingBuildService {
+    inner: Arc<dyn BuildService>,
+    logs_tx: broadcast::Sender<LogChunk>,
+}
+
+impl BuildService for LoggingBuildService {
+    fn do_build(&self, request: BuildRequest) -> futures::stream::BoxStream<'_, BuildUpdate> {
+        let store_path = request
+            .outputs
+            .first()
+            .map(|o| {
+                if o.path.starts_with('/') {
+                    o.path.clone()
+                } else {
+                    format!("/{}", o.path)
+                }
+            })
+            .unwrap_or_default();
+        let tx = self.logs_tx.clone();
+        self.inner
+            .do_build(request)
+            .inspect(move |update| match update {
+                BuildUpdate::ProducedStdout(data) => {
+                    let _ = tx.send(LogChunk {
+                        store_path: store_path.clone(),
+                        stream: 1,
+                        data: Bytes::copy_from_slice(data),
+                    });
+                }
+                BuildUpdate::ProducedStderr(data) => {
+                    let _ = tx.send(LogChunk {
+                        store_path: store_path.clone(),
+                        stream: 2,
+                        data: Bytes::copy_from_slice(data),
+                    });
+                }
+                _ => {}
+            })
+            .boxed()
+    }
+}
 
 /// Shared daemon-level store and build services reused across all sessions.
 #[derive(Clone)]
@@ -42,6 +88,8 @@ pub struct EvalSession {
     pub source_policies: Vec<SourcePolicy>,
     /// Per-session `BuildScheduler` owning isolated `KnownPaths` and `Fetcher`.
     pub scheduler: Arc<BuildScheduler>,
+    /// Live build stdout/stderr broadcast channel captured from `LoggingBuildService`.
+    pub logs_tx: broadcast::Sender<LogChunk>,
     /// Raw ATerm/JSON bytes for registered derivations (`drv_path` -> bytes).
     pub known_derivations: HashMap<String, Bytes>,
     /// Hash Derivation Modulo cache (`drv_path` -> HDM SHA-256).
@@ -109,12 +157,18 @@ impl SessionManager {
             .filter_map(|m| Url::parse(m).ok())
             .collect();
 
+        let (logs_tx, _) = broadcast::channel(256);
+        let logging_build_service: Arc<dyn BuildService> = Arc::new(LoggingBuildService {
+            inner: self.services.build_service.clone(),
+            logs_tx: logs_tx.clone(),
+        });
+
         let scheduler = Arc::new(BuildScheduler::new(
             self.services.blob_engine.clone(),
             self.services.directory_service.clone(),
             self.services.path_info_service.clone(),
             self.services.nar_calculation_service.clone(),
-            self.services.build_service.clone(),
+            logging_build_service,
             mirror_urls,
             self.services.max_concurrent_jobs,
             self.services.max_concurrent_fetches,
@@ -129,6 +183,7 @@ impl SessionManager {
             hashed_mirrors: req.hashed_mirrors,
             source_policies: req.source_policies,
             scheduler,
+            logs_tx,
             known_derivations: HashMap::new(),
             known_hdm: HashMap::new(),
             known_fetches: HashMap::new(),

@@ -1598,11 +1598,45 @@ impl EvalBridge for QuenixService {
         req: Request<RealizeStorePathsRequest>,
     ) -> Result<Response<Self::RealizeStorePathsStream>, Status> {
         let r = req.into_inner();
-        let scheduler = self.session_scheduler(&r.session_id)?;
+        let (scheduler, mut logs_rx) = {
+            let session = self.sessions.get(&r.session_id).ok_or_else(|| {
+                Status::invalid_argument(format!("unknown session_id: {}", r.session_id))
+            })?;
+            let s = session.read();
+            (s.scheduler.clone(), s.logs_tx.subscribe())
+        };
         let svc = self.clone();
 
-        let (tx, rx) = mpsc::channel(16);
+        let (tx, rx) = mpsc::channel(32);
+        let log_tx = tx.clone();
+        let log_forwarder = tokio::spawn(async move {
+            loop {
+                match logs_rx.recv().await {
+                    Ok(chunk) => {
+                        if log_tx
+                            .send(Ok(RealizeUpdate {
+                                kind: Some(realize_update::Kind::Log(chunk)),
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
         tokio::spawn(async move {
+            struct AbortGuard(tokio::task::JoinHandle<()>);
+            impl Drop for AbortGuard {
+                fn drop(&mut self) {
+                    self.0.abort();
+                }
+            }
+            let _log_guard = AbortGuard(log_forwarder);
+
             for store_path_str in r.store_paths {
                 let queued = OperationEvent {
                     session_id: r.session_id.clone(),
