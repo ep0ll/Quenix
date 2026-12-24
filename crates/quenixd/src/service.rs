@@ -467,7 +467,12 @@ impl EvalBridge for QuenixService {
             let mut hasher = Sha256::new();
             let mut total_size = 0u64;
 
-            for entry in WalkDir::new(&root_path).sort_by_file_name().into_iter().flatten() {
+            let mut it = WalkDir::new(&root_path).sort_by_file_name().into_iter();
+            while let Some(entry_res) = it.next() {
+                let entry = match entry_res {
+                    Ok(e) => e,
+                    Err(_) => continue,
+                };
                 if start.has_filter && entry.path() != root_path {
                     let qid = next_id.fetch_add(1, Ordering::Relaxed);
                     let ft = std_to_proto_file_type(entry.file_type());
@@ -484,6 +489,9 @@ impl EvalBridge for QuenixService {
                     match in_stream.message().await {
                         Ok(Some(msg)) => match msg.kind {
                             Some(filtered_ingest_client_message::Kind::Decision(d)) if !d.keep => {
+                                if entry.file_type().is_dir() {
+                                    it.skip_current_dir();
+                                }
                                 continue;
                             }
                             Some(filtered_ingest_client_message::Kind::Decision(_)) => {}

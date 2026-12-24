@@ -106,12 +106,12 @@ impl GrpcEvalIO {
     }
 
     /// Daemon-provided or pure-mode-pinned Unix timestamp (seals leak #1).
-    pub fn current_time(&self) -> i64 {
+    pub fn current_time_unix(&self) -> i64 {
         self.session.current_time_unix
     }
 
     /// Logical working directory for relative path & NIX_PATH lookup (seals leaks #4, #7).
-    pub fn current_dir(&self) -> &Path {
+    pub fn session_current_dir(&self) -> &Path {
         &self.session.current_dir
     }
 
@@ -315,6 +315,18 @@ impl EvalIO for GrpcEvalIO {
             .into_inner();
 
         resp.found.then(|| OsString::from_vec(resp.value.to_vec()))
+    }
+
+    fn current_time(&self) -> Option<i64> {
+        Some(self.session.current_time_unix)
+    }
+
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+        GrpcEvalIO::canonicalize(self, path)
+    }
+
+    fn current_dir(&self) -> io::Result<PathBuf> {
+        Ok(self.session.current_dir.clone())
     }
 }
 

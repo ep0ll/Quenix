@@ -9,6 +9,7 @@ rust-version.workspace = true
 # Strictly sandboxed: no `impure` / `StdIO`, no `reqwest`, no `walkdir`,
 # no `snix-store`, no `snix-build`, no `snix-build-glue`.
 snix-eval.workspace = true
+nix-compat.workspace = true
 quenix-proto = { path = "../quenix-proto" }
 
 bstr.workspace = true

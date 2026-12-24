@@ -34,7 +34,7 @@ use crate::glue::{FetchSpec, FilteredIngestStep, GlueBackend, GrpcGlueBackend};
 /// Returns all Quenix gRPC-backed builtins ready to register on `EvaluationBuilder`.
 pub fn quenix_builtins(backend: GrpcGlueBackend) -> Vec<(&'static str, Value)> {
     let backend = Rc::new(backend);
-    let current_time = backend.eval_io().current_time();
+    let current_time = backend.eval_io().current_time_unix();
 
     let mut out = Vec::with_capacity(18);
     out.push(("currentTime", Value::Integer(current_time)));
@@ -133,14 +133,11 @@ pub fn quenix_builtins(backend: GrpcGlueBackend) -> Vec<(&'static str, Value)> {
         }));
     }
 
-    // --- Pure glue builtins (moved out of daemon/glue per matrix) ---
+    // --- Pure glue builtins (reusing nix-compat for exact C++ Nix parity) ---
     out.push(make_builtin("placeholder", 1, |_co, mut args| async move {
         let output = args.pop().unwrap().to_str()?;
-        let mut hasher = Sha256::new();
-        hasher.update(b"nix-output:");
-        hasher.update(output.as_bytes());
-        let digest = hasher.finalize();
-        Ok(Value::from(format!("/{}", encode_nix_base32(&digest[..20]))))
+        let name = output.to_str()?;
+        Ok(Value::from(nix_compat::store_path::hash_placeholder(name)))
     }));
 
     out.push(make_builtin("parseFlakeRef", 1, |_co, mut args| async move {
@@ -725,18 +722,4 @@ fn parse_flake_ref_pure(input: &str) -> Result<NixAttrs, ErrorKind> {
     Ok(NixAttrs::from_iter(entries))
 }
 
-/// Minimal Nix base32 alphabet encoder used by pure `builtins.placeholder`.
-fn encode_nix_base32(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
-    let len = (bytes.len() * 8 - 1) / 5 + 1;
-    let mut out = String::with_capacity(len);
-    for n in (0..len).rev() {
-        let b = n * 5;
-        let i = b / 8;
-        let j = b % 8;
-        let c =
-            (bytes[i] >> j) | if i + 1 < bytes.len() { bytes[i + 1] << (8 - j) } else { 0 };
-        out.push(ALPHABET[(c & 0x1f) as usize] as char);
-    }
-    out
-}
+

@@ -15,9 +15,10 @@ license = "MIT"
 rust-version = "1.95.0"
 
 [workspace.dependencies]
-# Core Nix language crate from the sibling snix workspace.
-# `default-features = false` excludes `feature = "impure"` (`StdIO`) at compile time.
+# Core Nix language crates from the sibling snix workspace.
+# `default-features = false` excludes `feature = "impure"` (`StdIO`) and store/network deps at compile time.
 snix-eval = { path = "../snix/snix/eval", default-features = false }
+nix-compat = { path = "../snix/snix/nix-compat", default-features = false, features = ["flakeref"] }
 
 # Protobuf & gRPC (aligned with snix/snix/Cargo.toml versions)
 bytes = "1.7.1"

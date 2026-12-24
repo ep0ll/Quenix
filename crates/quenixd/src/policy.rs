@@ -96,7 +96,27 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Lexically normalize `.` and `..` components without touching the host filesystem.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(Component::ParentDir.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// Ensure `path` is inside one of `allowed_roots` (when `allowed_roots` is non-empty).
+/// Lexically normalizes `.` / `..` first so traversal like `/allowed/../etc/passwd`
+/// is always rejected.
 pub fn check_allowed_roots(
     path: &Path,
     allowed_roots: &[PathBuf],
@@ -105,10 +125,14 @@ pub fn check_allowed_roots(
     if allowed_roots.is_empty() {
         return Ok(());
     }
-    if path.starts_with(store_dir) {
+    let normalized = normalize_lexical(path);
+    if normalized.starts_with(store_dir) {
         return Ok(());
     }
-    if allowed_roots.iter().any(|root| path.starts_with(root)) {
+    if allowed_roots
+        .iter()
+        .any(|root| normalized.starts_with(normalize_lexical(root)))
+    {
         return Ok(());
     }
     Err(Status::permission_denied(format!(

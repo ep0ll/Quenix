@@ -31,6 +31,11 @@ pub fn evaluate_nix(
         .enable_import()
         .nix_path(nix_path)
         .add_builtins(quenix_builtins(backend))
+        // Reuse snix-glue's exact `builtins.derivation` Nix wrapper around `derivationStrict`.
+        .add_src_builtin(
+            "derivation",
+            include_str!("../../../../snix/snix/glue/src/builtins/derivation.nix"),
+        )
         .build();
 
     eval.evaluate(code, location)
