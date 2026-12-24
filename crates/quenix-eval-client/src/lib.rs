@@ -24,6 +24,9 @@ pub fn evaluate_nix(
     location: Option<PathBuf>,
 ) -> EvaluationResult {
     let nix_path = eval_io.nix_path().map(ToOwned::to_owned);
+    // Pre-normalize `location` to an absolute directory via gRPC session state so
+    // `snix-eval`'s `Compiler::new` never hits `std::env::current_dir()` (line 198).
+    let resolved_location = resolve_eval_location(&eval_io, location);
     let backend = GrpcGlueBackend::new(eval_io.clone());
     let io_box: Box<dyn EvalIO> = Box::new(eval_io);
 
@@ -38,5 +41,19 @@ pub fn evaluate_nix(
         )
         .build();
 
-    eval.evaluate(code, location)
+    eval.evaluate(code, Some(resolved_location))
+}
+
+fn resolve_eval_location(eval_io: &GrpcEvalIO, location: Option<PathBuf>) -> PathBuf {
+    let cwd = eval_io.session_current_dir();
+    let abs = match location {
+        Some(dir) if dir.is_absolute() => dir,
+        Some(rel) => cwd.join(rel),
+        None => cwd.to_path_buf(),
+    };
+    let mut resolved = eval_io.canonicalize(&abs).unwrap_or(abs);
+    if matches!(eval_io.file_type(&resolved), Ok(snix_eval::FileType::Regular)) {
+        resolved.pop();
+    }
+    resolved
 }

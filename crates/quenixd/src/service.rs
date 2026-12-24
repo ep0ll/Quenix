@@ -652,13 +652,13 @@ impl EvalBridge for QuenixService {
         let session = self.sessions.create(inner);
         let s = session.read();
 
-        let current_dir = std::env::current_dir()
-            .map(|p| Bytes::copy_from_slice(p.as_os_str().as_bytes()))
-            .unwrap_or_default();
+        let cwd_path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+        let current_dir = Bytes::copy_from_slice(cwd_path.as_os_str().as_bytes());
         let nix_path = if pure {
             String::new()
         } else {
-            std::env::var("NIX_PATH").unwrap_or_default()
+            let raw = std::env::var("NIX_PATH").unwrap_or_default();
+            normalize_nix_path(&raw, &cwd_path)
         };
         let home_dir = if pure {
             Bytes::new()
@@ -2534,4 +2534,29 @@ enum FetchSpec {
     Tarball(Option<[u8; 32]>),
     Nar(NixHash),
     Executable(NixHash),
+}
+
+/// Normalize every local relative entry in `NIX_PATH` to an absolute path on the daemon side
+/// so `snix-eval`'s `nix_search_path.rs:51` never calls `std::env::current_dir()`.
+fn normalize_nix_path(raw: &str, cwd: &Path) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    raw.split(':')
+        .map(|entry| {
+            let (prefix, value) = match entry.split_once('=') {
+                Some((p, v)) => (Some(p), v),
+                None => (None, entry),
+            };
+            if value.is_empty() || value.contains("://") || Path::new(value).is_absolute() {
+                return entry.to_string();
+            }
+            let abs = cwd.join(value);
+            match prefix {
+                Some(p) => format!("{p}={}", abs.to_string_lossy()),
+                None => abs.to_string_lossy().into_owned(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(":")
 }
