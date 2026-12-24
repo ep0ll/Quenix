@@ -1,0 +1,21 @@
+[package]
+name = "quenix-eval"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "quenix-eval"
+path = "src/main.rs"
+
+[dependencies]
+# Strictly isolated: zero reqwest, walkdir, snix-store, snix-build, snix-build-glue, or StdIO.
+clap.workspace = true
+quenix-eval-client = { path = "../quenix-eval-client" }
+quenix-proto = { path = "../quenix-proto" }
+snix-eval.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -1,0 +1,32 @@
+[package]
+name = "quenixd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "quenixd"
+path = "src/main.rs"
+
+[dependencies]
+# All privileged / non-sandboxed crates live strictly inside quenixd.
+clap.workspace = true
+futures.workspace = true
+nix-compat.workspace = true
+parking_lot.workspace = true
+prost.workspace = true
+quenix-proto = { path = "../quenix-proto" }
+regex.workspace = true
+snix-build.workspace = true
+snix-build-glue.workspace = true
+snix-castore.workspace = true
+snix-store.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+walkdir.workspace = true
