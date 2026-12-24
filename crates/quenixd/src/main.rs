@@ -24,6 +24,10 @@ struct Cli {
     #[arg(long, env = "QUENIXD_LISTEN", default_value = "127.0.0.1:8001")]
     listen: SocketAddr,
 
+    /// Optional Unix domain socket path to bind instead of TCP.
+    #[arg(long, env = "QUENIXD_LISTEN_UNIX")]
+    listen_unix: Option<std::path::PathBuf>,
+
     /// Nix store directory path.
     #[arg(long, env = "QUENIXD_STORE_DIR", default_value = "/nix/store")]
     store_dir: String,
@@ -99,13 +103,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let svc = QuenixService::new(cli.store_dir, cli.build_service_addr, services);
 
-    tracing::info!(addr = %cli.listen, "starting quenixd gRPC server");
-
-    Server::builder()
-        .add_service(EvalBridgeServer::new(svc.clone()))
-        .add_service(ControlServer::new(svc))
-        .serve(cli.listen)
-        .await?;
+    if let Some(sock_path) = cli.listen_unix {
+        if sock_path.exists() {
+            let _ = std::fs::remove_file(&sock_path);
+        }
+        if let Some(parent) = sock_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let uds = tokio::net::UnixListener::bind(&sock_path)?;
+        let uds_stream = tokio_stream::wrappers::UnixListenerStream::new(uds);
+        tracing::info!(socket = %sock_path.display(), "starting quenixd gRPC server on Unix socket");
+        Server::builder()
+            .add_service(EvalBridgeServer::new(svc.clone()))
+            .add_service(ControlServer::new(svc))
+            .serve_with_incoming(uds_stream)
+            .await?;
+    } else {
+        tracing::info!(addr = %cli.listen, "starting quenixd gRPC server");
+        Server::builder()
+            .add_service(EvalBridgeServer::new(svc.clone()))
+            .add_service(ControlServer::new(svc))
+            .serve(cli.listen)
+            .await?;
+    }
 
     Ok(())
 }

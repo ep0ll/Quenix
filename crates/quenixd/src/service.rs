@@ -472,17 +472,28 @@ impl QuenixService {
         if !git.rev.is_empty() {
             clone_cmd.arg("--no-checkout");
         }
-        clone_cmd.arg(&final_url).arg(&tmp_dir);
+        clone_cmd.arg("--").arg(&final_url).arg(&tmp_dir);
 
         let status = clone_cmd
             .status()
             .await
             .map_err(|e| Status::internal(format!("failed to invoke git: {e}")))?;
         if !status.success() {
-            return Err(Status::internal(format!(
+            let msg = format!(
                 "git clone failed with status {status} for {}",
                 redact_url(&final_url)
-            )));
+            );
+            self.emit_event(OperationEvent {
+                session_id: session_id.to_string(),
+                store_path: name.to_string(),
+                stage: OperationStage::Failed as i32,
+                cached: false,
+                current: 0,
+                total: 1,
+                timestamp: None,
+                message: msg.clone(),
+            });
+            return Err(Status::internal(msg));
         }
 
         if git.all_refs {
@@ -1708,20 +1719,36 @@ impl Control for QuenixService {
 
     async fn disk_usage(
         &self,
-        _req: Request<DiskUsageRequest>,
+        req: Request<DiskUsageRequest>,
     ) -> Result<Response<DiskUsageResponse>, Status> {
+        let filters = req.into_inner().filters;
         let mut stream = self.sessions.services().path_info_service.list();
         let mut records = Vec::new();
         while let Some(item) = stream.next().await {
             if let Ok(info) = item {
                 let sp = info.store_path.to_absolute_path();
+                let in_use = self.sessions.is_rooted(&sp);
+                let record_type = if info.deriver.is_some() {
+                    "derivation-output".to_string()
+                } else {
+                    "source".to_string()
+                };
+                if !filters.is_empty()
+                    && !filters.iter().any(|f| {
+                        if let Some(v) = f.strip_prefix("in_use=") {
+                            (v == "true" && in_use) || (v == "false" && !in_use)
+                        } else if let Some(v) = f.strip_prefix("record_type=") {
+                            record_type == v
+                        } else {
+                            sp.contains(f) || record_type.contains(f)
+                        }
+                    })
+                {
+                    continue;
+                }
                 records.push(UsageRecord {
-                    in_use: self.sessions.is_rooted(&sp),
-                    record_type: if info.deriver.is_some() {
-                        "derivation-output".to_string()
-                    } else {
-                        "source".to_string()
-                    },
+                    in_use,
+                    record_type,
                     store_path: sp,
                     size: info.nar_size,
                     created_at: None,
@@ -1777,8 +1804,12 @@ impl Control for QuenixService {
         req: Request<IndirectRootRequest>,
     ) -> Result<Response<RootResponse>, Status> {
         let r = req.into_inner();
-        self.sessions
-            .add_indirect_root(r.symlink_path.clone(), PathBuf::from(r.symlink_path));
+        let link_path = PathBuf::from(&r.symlink_path);
+        let rooted_key = std::fs::read_link(&link_path)
+            .or_else(|_| std::fs::canonicalize(&link_path))
+            .map(|target| target.to_string_lossy().to_string())
+            .unwrap_or_else(|_| r.symlink_path.clone());
+        self.sessions.add_indirect_root(rooted_key, link_path);
         Ok(Response::new(RootResponse {}))
     }
 

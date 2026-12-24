@@ -316,18 +316,6 @@ impl EvalIO for GrpcEvalIO {
 
         resp.found.then(|| OsString::from_vec(resp.value.to_vec()))
     }
-
-    fn current_time(&self) -> Option<i64> {
-        Some(self.session.current_time_unix)
-    }
-
-    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
-        GrpcEvalIO::canonicalize(self, path)
-    }
-
-    fn current_dir(&self) -> io::Result<PathBuf> {
-        Ok(self.session.current_dir.clone())
-    }
 }
 
 pub(crate) fn path_to_bytes(path: &Path) -> Bytes {
