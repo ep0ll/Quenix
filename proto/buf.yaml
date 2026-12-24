@@ -1,0 +1,12 @@
+version: v1
+name: buf.build/quenix/proto
+lint:
+  use:
+    - STANDARD
+    - FILE_LOWER_SNAKE_CASE
+  except:
+    - ENUM_VALUE_PREFIX
+    - PACKAGE_VERSION_SUFFIX
+breaking:
+  use:
+    - FILE

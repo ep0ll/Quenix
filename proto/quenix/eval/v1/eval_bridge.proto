@@ -97,7 +97,13 @@ message CreateSessionResponse {
   string store_dir = 2;
   int64 current_time_unix = 3;
   repeated quenix.common.v1.ApiCap capabilities = 4;
-  reserved 5 to 15;
+  // Logical working directory for relative path & NIX_PATH resolution.
+  bytes current_dir = 5;
+  // Policy-filtered NIX_PATH string (empty in pure mode unless allowed).
+  string nix_path = 6;
+  // Policy-filtered HOME directory for ~/... path literals (empty in pure mode).
+  bytes home_dir = 7;
+  reserved 8 to 15;
 }
 
 message CloseSessionRequest {

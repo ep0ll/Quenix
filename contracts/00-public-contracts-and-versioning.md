@@ -10,7 +10,7 @@ Quenix follows strict additive-only evolution within a major package version (`v
 2. **Never change a field's type or cardinality** (`singular` ↔ `repeated`) in `v1`. Add a new field and deprecate the old one.
 3. **Never rename packages or RPC method names** within `v1`. Breaking changes require a new package (`v2`) served side by side with `v1`.
 4. **Always use `quenix.common.v1` canonical types** for hashes (`HashDigest`), spans (`SourceSpan`), progress (`OperationEvent`), store path info (`StorePathInfo`), policies (`SourcePolicy`), and capabilities (`ApiCap`).
-5. **Follow `snix/buf.yaml` lint conventions**: `BASIC`, `FILE_LOWER_SNAKE_CASE`.
+5. **Enforce via `buf` in CI**: `proto/buf.yaml` enforces `STANDARD`, `FILE_LOWER_SNAKE_CASE`, and `FILE`-level breaking-change checks.
 
 ## 2. Capability Negotiation Registry (`ApiCap`)
 
@@ -47,9 +47,11 @@ All URLs in error messages and `HashMismatchError.subject` / `PolicyDeniedError.
 
 To keep `snix-eval` and `snix-glue` decoupled from gRPC transport details:
 
-- **`snix_eval::EvalIO`**: Remains the sole filesystem/env/clock/canonicalize seam inside `snix-eval`. Add only minimal additive methods with safe default impls:
+- **`snix_eval::EvalIO`**: Sole filesystem/env/clock/path-resolution seam inside `snix-eval`. Add only minimal additive methods with safe default impls:
   - `fn current_time(&self) -> Option<i64> { None }`
   - `fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> { Ok(path.to_path_buf()) }`
+  - `fn current_dir(&self) -> io::Result<PathBuf> { Err(io::Error::new(io::ErrorKind::Unsupported, "current_dir unavailable")) }`
+- **`Compiler` input contract**: Pass `root_dir` (pre-resolved directory), `canonical_file_path` (for `__curPos`), and `nix_path` explicitly so compiling Nix code performs **zero** `std::fs` or `std::env` calls.
 - **`GlueBackend` (new trait in `snix-glue`)**: Abstracts store ingestion, fetching, derivation registration, and realization so builtins in `derivation.rs`, `fetchers.rs`, and `import.rs` never depend on concrete `SnixStoreIO` or `tonic::Channel` types.
   - Implementations: `SnixStoreIO` (in-process) and `GrpcGlueBackend` (over `EvalBridge`).
 
@@ -58,4 +60,5 @@ To keep `snix-eval` and `snix-glue` decoupled from gRPC transport details:
 1. **Daemon owns `KnownPaths`**: Each `EvalSession` owns its own `KnownPaths` registry. Concurrent sessions never share unbuilt derivations or deferred fetches.
 2. **Daemon owns `Store` & `BuildService`**: Only `quenixd` reads/writes `BlobEngine`, `DirectoryService`, `PathInfoService`, `NarCalculationService`, and invokes `BuildService`.
 3. **Evaluator owns VM & Closures**: Only the evaluator executes Nix bytecode and filter closures (`builtins.filterSource` / `builtins.path { filter = ...; }`).
-4. **Evaluator binary is pure by construction**: `quenix-eval` compiles without `snix-eval/impure` (`StdIO`), `reqwest`, `walkdir`, `snix-store`, `snix-build`, or `snix-build-glue`.
+4. **Evaluator binary is pure by construction**: `quenix-eval` compiles without `snix-eval/impure` (`StdIO`), `reqwest`, `walkdir`, `snix-store`, `snix-build`, or `snix-build-glue`, and performs zero `std::fs` / `std::env` / `SystemTime` calls.
+5. **Session-scoped environment defaults**: `store_dir`, `current_time_unix`, `current_dir`, `nix_path`, and `home_dir` are returned upfront in `CreateSessionResponse` and cached by `GrpcEvalIO` (empty/pinned in pure mode).
