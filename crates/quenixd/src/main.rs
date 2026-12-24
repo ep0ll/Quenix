@@ -2,6 +2,7 @@ mod errors;
 mod policy;
 mod service;
 mod session;
+mod store_helpers;
 
 use std::net::SocketAddr;
 
@@ -9,7 +10,12 @@ use clap::Parser;
 use quenix_proto::control::v1::control_server::ControlServer;
 use quenix_proto::eval::v1::eval_bridge_server::EvalBridgeServer;
 use service::QuenixService;
+use session::DaemonServices;
+use snix_build::buildservice;
+use snix_castore::utils as castore_utils;
+use snix_store::utils as store_utils;
 use tonic::transport::Server;
+use url::Url;
 
 #[derive(Parser, Debug)]
 #[command(name = "quenixd", about = "Privileged Quenix daemon serving EvalBridge & Control over gRPC")]
@@ -21,6 +27,34 @@ struct Cli {
     /// Nix store directory path.
     #[arg(long, env = "QUENIXD_STORE_DIR", default_value = "/nix/store")]
     store_dir: String,
+
+    /// snix-castore BlobStore address (e.g. `memory:`, `objectstore+file:/path`).
+    #[arg(long, env = "QUENIXD_BLOB_STORE_ADDR", default_value = "memory:")]
+    blob_store_addr: Url,
+
+    /// snix-castore ChunkStore address (e.g. `memory:`, `objectstore+file:/path`).
+    #[arg(long, env = "QUENIXD_CHUNK_STORE_ADDR", default_value = "memory:")]
+    chunk_store_addr: Url,
+
+    /// snix-castore DirectoryService address (e.g. `redb+memory:`, `redb:/path`).
+    #[arg(long, env = "QUENIXD_DIRECTORY_SERVICE_ADDR", default_value = "redb+memory:")]
+    directory_service_addr: Url,
+
+    /// snix-store PathInfoService address (e.g. `redb+memory:`, `redb:/path`).
+    #[arg(long, env = "QUENIXD_PATH_INFO_SERVICE_ADDR", default_value = "redb+memory:")]
+    path_info_service_addr: Url,
+
+    /// snix-build BuildService address (e.g. `dummy:`, `oci:/path`, `bwrap:/path`, `grpc+http://...`).
+    #[arg(long, env = "QUENIXD_BUILD_SERVICE_ADDR", default_value = "dummy:")]
+    build_service_addr: String,
+
+    /// Maximum concurrent derivation builds.
+    #[arg(long, env = "QUENIXD_MAX_CONCURRENT_JOBS", default_value_t = 4)]
+    max_concurrent_jobs: usize,
+
+    /// Maximum concurrent source fetches.
+    #[arg(long, env = "QUENIXD_MAX_CONCURRENT_FETCHES", default_value_t = 4)]
+    max_concurrent_fetches: usize,
 }
 
 #[tokio::main]
@@ -30,7 +64,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cli = Cli::parse();
-    let svc = QuenixService::new(cli.store_dir);
+
+    let store_urls = store_utils::ServiceUrls {
+        castore_service_addrs: castore_utils::ServiceUrls {
+            blob_store_addr: cli.blob_store_addr,
+            chunk_store_addr: cli.chunk_store_addr,
+            directory_service_addr: cli.directory_service_addr,
+        },
+        path_info_service_addr: cli.path_info_service_addr,
+    };
+
+    let (_blob_store, _chunk_store, blob_engine, directory_service, path_info_service, nar_calculation_service) =
+        store_utils::construct_services(store_urls)
+            .await
+            .map_err(|e| format!("failed to construct store services: {e}"))?;
+
+    let build_service = buildservice::from_addr(
+        &cli.build_service_addr,
+        blob_engine.clone(),
+        directory_service.clone(),
+    )
+    .await
+    .map_err(|e| format!("failed to construct build service '{}': {e}", cli.build_service_addr))?;
+
+    let services = DaemonServices {
+        blob_engine,
+        directory_service,
+        path_info_service,
+        nar_calculation_service,
+        build_service,
+        max_concurrent_jobs: cli.max_concurrent_jobs.max(1),
+        max_concurrent_fetches: cli.max_concurrent_fetches.max(1),
+    };
+
+    let svc = QuenixService::new(cli.store_dir, cli.build_service_addr, services);
 
     tracing::info!(addr = %cli.listen, "starting quenixd gRPC server");
 

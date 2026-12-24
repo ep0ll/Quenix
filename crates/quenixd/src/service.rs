@@ -1,15 +1,19 @@
 //! `EvalBridge` and `Control` gRPC service implementations for `quenixd`.
+//!
+//! Backed by `snix-castore`, `snix-store`, `snix-build`, and `snix-build-glue`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use data_encoding::HEXLOWER;
-use md5::Md5;
+use futures::StreamExt;
+use nix_compat::nixhash::{CAHash, CAHashMode, NixHash};
+use nix_compat::store_path::{StorePath, StorePathName, build_ca_path, build_text_path};
 use quenix_proto::caps;
 use quenix_proto::common::v1::{
     ApiCap, FileMeta, FileType as ProtoFileType, HashAlgo, HashDigest, OperationEvent,
@@ -18,30 +22,41 @@ use quenix_proto::common::v1::{
 use quenix_proto::control::v1::control_server::Control;
 use quenix_proto::control::v1::{
     BytesMessage, DiskUsageRequest, DiskUsageResponse, IndirectRootRequest, InfoRequest,
-    InfoResponse, PruneRequest, RootRequest, RootResponse, WatchStatusRequest,
+    InfoResponse, PruneRequest, RootRequest, RootResponse, UsageRecord, WatchStatusRequest,
 };
 use quenix_proto::eval::v1::eval_bridge_server::EvalBridge;
 use quenix_proto::eval::v1::{
     CanonicalizePathResponse, CloseSessionRequest, CloseSessionResponse, CreateSessionRequest,
-    CreateSessionResponse, DirEntry, EmitWarningRequest, EmitWarningResponse,
-    FetchSourceRequest, FetchSourceResponse, FileChunk, FilterQuery,
-    FilteredIngestClientMessage, FilteredIngestServerMessage, GetEnvRequest, GetEnvResponse,
-    HashFileRequest, HashFileResponse, ImportPathRequest, OpenFileRequest, PathExistsResponse,
-    PathRequest, ReadDirResponse, RealizeStorePathsRequest, RealizeUpdate,
-    RegisterDerivationRequest, RegisterDerivationResponse, StatFileResponse,
-    WriteTextToStoreRequest, fetch_source_request, filtered_ingest_client_message,
-    filtered_ingest_server_message, realize_update,
+    CreateSessionResponse, DirEntry, EmitWarningRequest, EmitWarningResponse, FetchSourceRequest,
+    FetchSourceResponse, FileChunk, FilterQuery, FilteredIngestClientMessage,
+    FilteredIngestServerMessage, GetEnvRequest, GetEnvResponse, HashFileRequest, HashFileResponse,
+    ImportPathRequest, OpenFileRequest, PathExistsResponse, PathRequest, ReadDirResponse,
+    RealizeStorePathsRequest, RealizeUpdate, RegisterDerivationRequest, RegisterDerivationResponse,
+    StatFileResponse, WriteTextToStoreRequest, fetch_source_request,
+    filtered_ingest_client_message, filtered_ingest_server_message, realize_update,
 };
-use sha1::Sha1;
-use sha2::{Digest, Sha256, Sha512};
-use tokio::sync::mpsc;
+use sha2::{Digest, Sha256};
+use snix_build_glue::fetchers::{Fetch, FetcherError};
+use snix_build_glue::scheduler::BuildScheduler;
+use snix_castore::Node;
+use snix_castore::import::fs::{dir_entry_to_ingestion_entry, ingest_path};
+use snix_castore::import::ingest_entries;
+use snix_castore::refscan::ReferenceScanner;
+use snix_store::path_info::PathInfo;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{broadcast, mpsc};
 use tokio_stream::Stream;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
+use url::Url;
 use walkdir::WalkDir;
 
 use crate::policy::{PolicyDecision, check_allowed_roots, evaluate_policy, redact_url};
-use crate::session::SessionManager;
+use crate::session::{DaemonServices, SessionManager};
+use crate::store_helpers::{
+    hash_file_bytes, nix_hash_to_proto, node_to_file_meta, proto_to_nix_hash,
+    proto_to_sha256_bytes, std_to_proto_file_type,
+};
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 
@@ -50,20 +65,29 @@ const COREPKGS_FETCHURL_NIX: &[u8] =
     include_bytes!("../../../../snix/snix/glue/src/fetchurl.nix");
 
 /// Core gRPC service implementing both `EvalBridge` and `Control`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct QuenixService {
     sessions: SessionManager,
     store_dir: String,
+    build_backend: String,
     version: String,
+    events_tx: broadcast::Sender<OperationEvent>,
 }
 
 impl QuenixService {
-    pub fn new(store_dir: String) -> Self {
+    pub fn new(store_dir: String, build_backend: String, services: DaemonServices) -> Self {
+        let (events_tx, _) = broadcast::channel(256);
         Self {
-            sessions: SessionManager::new(),
+            sessions: SessionManager::new(services),
             store_dir,
+            build_backend,
             version: env!("CARGO_PKG_VERSION").to_string(),
+            events_tx,
         }
+    }
+
+    fn emit_event(&self, event: OperationEvent) {
+        let _ = self.events_tx.send(event);
     }
 
     fn capabilities(&self) -> Vec<ApiCap> {
@@ -120,14 +144,24 @@ impl QuenixService {
     }
 
     fn server_info(&self) -> ServerInfo {
+        let s = self.sessions.services();
         ServerInfo {
             version: self.version.clone(),
             store_dir: self.store_dir.clone(),
-            build_backends: vec!["local".to_string()],
-            max_concurrent_jobs: 4,
-            max_concurrent_fetches: 8,
+            build_backends: vec![self.build_backend.clone()],
+            max_concurrent_jobs: s.max_concurrent_jobs as u32,
+            max_concurrent_fetches: s.max_concurrent_fetches as u32,
             capabilities: self.capabilities(),
         }
+    }
+
+    fn session_scheduler(&self, session_id: &str) -> Result<Arc<BuildScheduler>, Status> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| Status::invalid_argument(format!("unknown session_id: {session_id}")))?;
+        let sched = session.read().scheduler.clone();
+        Ok(sched)
     }
 
     fn validate_session_path(
@@ -156,11 +190,136 @@ impl QuenixService {
         }
         Ok((path, s.store_dir.clone()))
     }
+
+    /// Resolves a `/nix/store/<hash>-<name>[/subpath...]` path in `PathInfoService`,
+    /// optionally triggering realization (IFD) if `realize_if_needed` is true.
+    async fn resolve_store_node(
+        &self,
+        session_id: &str,
+        raw_path: &str,
+        realize_if_needed: bool,
+    ) -> Result<Option<Node>, Status> {
+        let store_prefix = format!("{}/", self.store_dir.trim_end_matches('/'));
+        let Some(rest) = raw_path.strip_prefix(&store_prefix) else {
+            return Ok(None);
+        };
+        let (sp_part, subpath) = match rest.split_once('/') {
+            Some((head, tail)) => (head, tail.trim_matches('/')),
+            None => (rest, ""),
+        };
+        let Ok(sp) = StorePath::from_bytes(sp_part.as_bytes()) else {
+            return Ok(None);
+        };
+
+        let services = self.sessions.services();
+        let mut path_info = services
+            .path_info_service
+            .get(*sp.digest())
+            .await
+            .map_err(|e| Status::internal(format!("path_info lookup failed: {e}")))?;
+
+        if path_info.is_none() && realize_if_needed {
+            let scheduler = self.session_scheduler(session_id)?;
+            path_info = scheduler
+                .realize_store_path(&sp.as_ref())
+                .await
+                .map_err(|e| Status::aborted(format!("IFD realization failed for {sp}: {e}")))?;
+        }
+
+        let Some(info) = path_info else {
+            return Ok(None);
+        };
+
+        let mut current = info.node;
+        if subpath.is_empty() {
+            return Ok(Some(current));
+        }
+
+        for component in subpath.split('/').filter(|c| !c.is_empty()) {
+            match current {
+                Node::Directory { digest, .. } => {
+                    let dir = services
+                        .directory_service
+                        .get(&digest)
+                        .await
+                        .map_err(|e| Status::internal(format!("directory lookup failed: {e}")))?
+                        .ok_or_else(|| Status::not_found(format!("missing directory {digest}")))?;
+                    let Some((_, child)) = dir.nodes().find(|(n, _)| n.as_ref() == component.as_bytes()) else {
+                        return Ok(None);
+                    };
+                    current = child.clone();
+                }
+                _ => return Ok(None),
+            }
+        }
+
+        Ok(Some(current))
+    }
+
+    async fn persist_node_as_ca(
+        &self,
+        name: &str,
+        node: Node,
+        expected_hash: Option<&HashDigest>,
+    ) -> Result<StorePathInfo, Status> {
+        let services = self.sessions.services();
+        let (nar_size, nar_sha256) = services
+            .nar_calculation_service
+            .calculate_nar(&node)
+            .await
+            .map_err(|e| Status::internal(format!("failed to calculate NAR: {e}")))?;
+
+        if let Some(exp_proto) = expected_hash {
+            let exp_nix = proto_to_nix_hash(exp_proto)?;
+            let actual_nix = NixHash::Sha256(nar_sha256);
+            if exp_nix != actual_nix {
+                return Err(crate::errors::hash_mismatch(
+                    name,
+                    Some(exp_proto.clone()),
+                    Some(nix_hash_to_proto(&actual_nix)),
+                ));
+            }
+        }
+
+        let sp_name = StorePathName::from_str(name)
+            .map_err(|e| Status::invalid_argument(format!("invalid store path name '{name}': {e}")))?;
+        let ca_hash = CAHash::Nar(NixHash::Sha256(nar_sha256));
+        let store_path = build_ca_path(sp_name, ca_hash.mode() == CAHashMode::Nar, &ca_hash.hash(), [], false)
+            .to_owned();
+
+        let path_info = PathInfo {
+            store_path: store_path.clone(),
+            node,
+            references: vec![],
+            nar_size,
+            nar_sha256,
+            signatures: vec![],
+            deriver: None,
+            ca: Some(ca_hash),
+        };
+
+        services
+            .path_info_service
+            .put(path_info)
+            .await
+            .map_err(|e| Status::internal(format!("failed to persist PathInfo: {e}")))?;
+
+        Ok(StorePathInfo {
+            store_path: store_path.to_absolute_path(),
+            nar_sha256: Bytes::copy_from_slice(&nar_sha256),
+            nar_size,
+            references: Vec::new(),
+            deriver: String::new(),
+        })
+    }
 }
 
 #[tonic::async_trait]
 impl EvalBridge for QuenixService {
-    async fn ping(&self, _req: Request<quenix_proto::eval::v1::PingRequest>) -> Result<Response<quenix_proto::eval::v1::PongResponse>, Status> {
+    async fn ping(
+        &self,
+        _req: Request<quenix_proto::eval::v1::PingRequest>,
+    ) -> Result<Response<quenix_proto::eval::v1::PongResponse>, Status> {
         Ok(Response::new(quenix_proto::eval::v1::PongResponse {
             server_info: Some(self.server_info()),
         }))
@@ -219,6 +378,12 @@ impl EvalBridge for QuenixService {
         if raw_str == COREPKGS_FETCHURL_PATH || self.sessions.find_store_file(&raw_str).is_some() {
             return Ok(Response::new(PathExistsResponse { exists: true }));
         }
+        if let Some(_) = self
+            .resolve_store_node(&r.session_id, &raw_str, r.realize_if_needed)
+            .await?
+        {
+            return Ok(Response::new(PathExistsResponse { exists: true }));
+        }
         let (path, _) = self.validate_session_path(&r.session_id, &r.path, PolicyKind::FsRead)?;
         Ok(Response::new(PathExistsResponse {
             exists: path.try_exists().unwrap_or(false),
@@ -249,6 +414,16 @@ impl EvalBridge for QuenixService {
                     size: data.len() as u64,
                     executable: false,
                 }),
+            }));
+        }
+        if let Some(node) = self
+            .resolve_store_node(&r.session_id, &raw_str, r.realize_if_needed)
+            .await?
+        {
+            let meta = node_to_file_meta(&node);
+            return Ok(Response::new(StatFileResponse {
+                exists: true,
+                meta: Some(meta),
             }));
         }
         let (path, _) = self.validate_session_path(&r.session_id, &r.path, PolicyKind::FsRead)?;
@@ -284,6 +459,32 @@ impl EvalBridge for QuenixService {
         req: Request<PathRequest>,
     ) -> Result<Response<ReadDirResponse>, Status> {
         let r = req.into_inner();
+        let raw_str = String::from_utf8_lossy(&r.path);
+        if let Some(node) = self
+            .resolve_store_node(&r.session_id, &raw_str, r.realize_if_needed)
+            .await?
+        {
+            let Node::Directory { digest, .. } = node else {
+                return Err(Status::invalid_argument(format!("{raw_str} is not a directory")));
+            };
+            let dir = self
+                .sessions
+                .services()
+                .directory_service
+                .get(&digest)
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?
+                .ok_or_else(|| Status::not_found(format!("missing directory {digest}")))?;
+            let entries = dir
+                .nodes()
+                .map(|(name, child)| DirEntry {
+                    name: Bytes::copy_from_slice(name.as_ref()),
+                    file_type: node_to_file_meta(child).file_type,
+                })
+                .collect();
+            return Ok(Response::new(ReadDirResponse { entries }));
+        }
+
         let (path, _) = self.validate_session_path(&r.session_id, &r.path, PolicyKind::FsRead)?;
         let iter = std::fs::read_dir(&path)
             .map_err(|e| Status::not_found(format!("{}: {e}", path.display())))?;
@@ -325,6 +526,64 @@ impl EvalBridge for QuenixService {
             let slice = data.slice(start..end);
             let (tx, rx) = mpsc::channel(1);
             let _ = tx.send(Ok(FileChunk { data: slice })).await;
+            return Ok(Response::new(Box::pin(ReceiverStream::new(rx))));
+        }
+
+        if let Some(node) = self
+            .resolve_store_node(&r.session_id, &raw_str, r.realize_if_needed)
+            .await?
+        {
+            let Node::File { digest, size, .. } = node else {
+                return Err(Status::invalid_argument(format!("{raw_str} is not a regular file")));
+            };
+            let reader = self
+                .sessions
+                .services()
+                .blob_engine
+                .open_read(&digest, Some(size))
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?
+                .ok_or_else(|| Status::not_found(format!("missing blob {digest}")))?;
+            let (tx, rx) = mpsc::channel(8);
+            tokio::spawn(async move {
+                let mut reader = reader;
+                let mut offset = r.offset;
+                let mut remaining = if r.length == 0 { u64::MAX } else { r.length };
+                let mut buf = vec![0u8; 64 * 1024];
+                while offset > 0 {
+                    let skip = buf.len().min(offset as usize);
+                    match reader.read(&mut buf[..skip]).await {
+                        Ok(0) => return,
+                        Ok(n) => offset -= n as u64,
+                        Err(e) => {
+                            let _ = tx.send(Err(Status::internal(e.to_string()))).await;
+                            return;
+                        }
+                    }
+                }
+                while remaining > 0 {
+                    let to_read = buf.len().min(remaining as usize);
+                    match reader.read(&mut buf[..to_read]).await {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            remaining -= n as u64;
+                            if tx
+                                .send(Ok(FileChunk {
+                                    data: Bytes::copy_from_slice(&buf[..n]),
+                                }))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(Status::internal(e.to_string()))).await;
+                            break;
+                        }
+                    }
+                }
+            });
             return Ok(Response::new(Box::pin(ReceiverStream::new(rx))));
         }
 
@@ -374,8 +633,38 @@ impl EvalBridge for QuenixService {
         req: Request<HashFileRequest>,
     ) -> Result<Response<HashFileResponse>, Status> {
         let r = req.into_inner();
-        let (path, _) = self.validate_session_path(&r.session_id, &r.path, PolicyKind::FsRead)?;
         let algo = HashAlgo::try_from(r.algo).unwrap_or(HashAlgo::Unspecified);
+        let raw_str = String::from_utf8_lossy(&r.path);
+        if let Some(node) = self
+            .resolve_store_node(&r.session_id, &raw_str, r.realize_if_needed)
+            .await?
+        {
+            let Node::File { digest, size, .. } = node else {
+                return Err(Status::invalid_argument(format!("{raw_str} is not a regular file")));
+            };
+            let mut reader = self
+                .sessions
+                .services()
+                .blob_engine
+                .open_read(&digest, Some(size))
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?
+                .ok_or_else(|| Status::not_found(format!("missing blob {digest}")))?;
+            let mut data = Vec::with_capacity(size as usize);
+            reader
+                .read_to_end(&mut data)
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?;
+            let raw = hash_file_bytes(algo, &mut data.as_slice())?;
+            return Ok(Response::new(HashFileResponse {
+                digest: Some(HashDigest {
+                    algo: algo as i32,
+                    format: Some(hash_digest::Format::Raw(raw)),
+                }),
+            }));
+        }
+
+        let (path, _) = self.validate_session_path(&r.session_id, &r.path, PolicyKind::FsRead)?;
         let mut file = std::fs::File::open(&path)
             .map_err(|e| Status::not_found(format!("{}: {e}", path.display())))?;
         let raw = hash_file_bytes(algo, &mut file)?;
@@ -444,8 +733,7 @@ impl EvalBridge for QuenixService {
         req: Request<ImportPathRequest>,
     ) -> Result<Response<StorePathInfo>, Status> {
         let r = req.into_inner();
-        let (path, store_dir) =
-            self.validate_session_path(&r.session_id, &r.path, PolicyKind::FsImport)?;
+        let (path, _) = self.validate_session_path(&r.session_id, &r.path, PolicyKind::FsImport)?;
         let name = if r.name.is_empty() {
             path.file_name()
                 .map(|n| n.to_string_lossy().to_string())
@@ -453,17 +741,21 @@ impl EvalBridge for QuenixService {
         } else {
             String::from_utf8_lossy(&r.name).to_string()
         };
-        let mut h = Sha256::new();
-        h.update(path.as_os_str().as_bytes());
-        let digest = h.finalize();
-        let hash_prefix = &HEXLOWER.encode(&digest)[..32];
-        Ok(Response::new(StorePathInfo {
-            store_path: format!("{store_dir}/{hash_prefix}-{name}"),
-            nar_sha256: Bytes::copy_from_slice(&digest),
-            nar_size: 0,
-            references: Vec::new(),
-            deriver: String::new(),
-        }))
+
+        let services = self.sessions.services();
+        let node = ingest_path(
+            services.blob_engine.clone(),
+            services.directory_service.clone(),
+            &path,
+            None::<&ReferenceScanner<Vec<u8>>>,
+        )
+        .await
+        .map_err(|e| Status::internal(format!("failed to ingest {}: {e}", path.display())))?;
+
+        let info = self
+            .persist_node_as_ca(&name, node, r.expected_hash.as_ref())
+            .await?;
+        Ok(Response::new(info))
     }
 
     async fn write_text_to_store(
@@ -476,31 +768,63 @@ impl EvalBridge for QuenixService {
             .get(&r.session_id)
             .ok_or_else(|| Status::invalid_argument("unknown session_id"))?;
         let name = String::from_utf8_lossy(&r.name).to_string();
-        let refs: std::collections::BTreeSet<nix_compat::store_path::StorePath> = r
+        let refs: BTreeSet<StorePath> = r
             .references
             .iter()
-            .filter_map(|p| nix_compat::store_path::StorePath::from_absolute_path(p.as_bytes()).ok())
+            .filter_map(|p| StorePath::from_absolute_path(p.as_bytes()).ok())
             .collect();
-        let sp_name = nix_compat::store_path::StorePathName::from_str(&name)
+        let sp_name = StorePathName::from_str(&name)
             .map_err(|e| Status::invalid_argument(format!("invalid store path name: {e}")))?;
-        let store_path = nix_compat::store_path::build_text_path(
-            sp_name,
-            &r.content,
-            refs.iter().map(|p| p.as_ref()),
-        )
-        .to_absolute_path();
-        let digest = Sha256::digest(&r.content);
-        let size = r.content.len() as u64;
+        let store_path =
+            build_text_path(sp_name, &r.content, refs.iter().map(|p| p.as_ref())).to_owned();
+        let store_path_abs = store_path.to_absolute_path();
+
+        let services = self.sessions.services();
+        let mut writer = services.blob_engine.open_write().await;
+        writer
+            .write_all(&r.content)
+            .await
+            .map_err(|e| Status::internal(format!("blob write failed: {e}")))?;
+        let digest = writer
+            .close()
+            .await
+            .map_err(|e| Status::internal(format!("blob close failed: {e}")))?;
+        let node = Node::File {
+            digest,
+            size: r.content.len() as u64,
+            executable: false,
+        };
+        let (nar_size, nar_sha256) = services
+            .nar_calculation_service
+            .calculate_nar(&node)
+            .await
+            .map_err(|e| Status::internal(format!("NAR calculation failed: {e}")))?;
+
+        let path_info = PathInfo {
+            store_path,
+            node,
+            references: refs.into_iter().collect(),
+            nar_size,
+            nar_sha256,
+            signatures: vec![],
+            deriver: None,
+            ca: Some(CAHash::Text(Sha256::digest(&r.content).into())),
+        };
+        services
+            .path_info_service
+            .put(path_info)
+            .await
+            .map_err(|e| Status::internal(format!("failed to persist PathInfo: {e}")))?;
 
         session
             .write()
             .store_files
-            .insert(store_path.clone(), r.content);
+            .insert(store_path_abs.clone(), r.content);
 
         Ok(Response::new(StorePathInfo {
-            store_path,
-            nar_sha256: Bytes::copy_from_slice(&digest),
-            nar_size: size,
+            store_path: store_path_abs,
+            nar_sha256: Bytes::copy_from_slice(&nar_sha256),
+            nar_size,
             references: r.references,
             deriver: String::new(),
         }))
@@ -522,7 +846,7 @@ impl EvalBridge for QuenixService {
             _ => return Err(Status::invalid_argument("first message must be Start")),
         };
 
-        let (root_path, store_dir) =
+        let (root_path, _) =
             self.validate_session_path(&start.session_id, &start.path, PolicyKind::FsImport)?;
         let name = if start.name.is_empty() {
             root_path
@@ -533,13 +857,21 @@ impl EvalBridge for QuenixService {
             String::from_utf8_lossy(&start.name).to_string()
         };
 
+        let svc = self.clone();
         let (tx, rx) = mpsc::channel(16);
         tokio::spawn(async move {
             let next_id = AtomicU64::new(1);
-            let mut hasher = Sha256::new();
-            let mut total_size = 0u64;
+            let services = svc.sessions.services();
+            let prefix = root_path.parent().unwrap_or_else(|| Path::new(""));
+            let mut entries = Vec::new();
 
-            let mut it = WalkDir::new(&root_path).sort_by_file_name().into_iter();
+            let mut it = WalkDir::new(&root_path)
+                .follow_links(false)
+                .follow_root_links(false)
+                .contents_first(false)
+                .sort_by_file_name()
+                .into_iter();
+
             while let Some(entry_res) = it.next() {
                 let entry = match entry_res {
                     Ok(e) => e,
@@ -581,24 +913,55 @@ impl EvalBridge for QuenixService {
                         }
                     }
                 }
-                hasher.update(entry.path().as_os_str().as_bytes());
-                if let Ok(m) = entry.metadata() {
-                    total_size += m.len();
-                }
+                entries.push(entry);
             }
 
-            let digest = hasher.finalize();
-            let hash_prefix = &HEXLOWER.encode(&digest)[..32];
-            let result = FilteredIngestServerMessage {
-                kind: Some(filtered_ingest_server_message::Kind::Result(StorePathInfo {
-                    store_path: format!("{store_dir}/{hash_prefix}-{name}"),
-                    nar_sha256: Bytes::copy_from_slice(&digest),
-                    nar_size: total_size,
-                    references: Vec::new(),
-                    deriver: String::new(),
-                })),
+            // `ingest_entries` expects entries in contents-first order.
+            entries.reverse();
+            let blob_engine = services.blob_engine.clone();
+            let ing_stream = futures::stream::iter(entries)
+                .then(move |de| {
+                    let be = blob_engine.clone();
+                    async move {
+                        dir_entry_to_ingestion_entry(
+                            be,
+                            &de,
+                            prefix,
+                            None::<&ReferenceScanner<Vec<u8>>>,
+                        )
+                        .await
+                    }
+                })
+                .boxed();
+
+            let root_node = match ingest_entries(services.directory_service.clone(), ing_stream).await
+            {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = tx
+                        .send(Err(Status::internal(format!(
+                            "filtered ingestion failed: {e}"
+                        ))))
+                        .await;
+                    return;
+                }
             };
-            let _ = tx.send(Ok(result)).await;
+
+            match svc
+                .persist_node_as_ca(&name, root_node, start.expected_hash.as_ref())
+                .await
+            {
+                Ok(info) => {
+                    let _ = tx
+                        .send(Ok(FilteredIngestServerMessage {
+                            kind: Some(filtered_ingest_server_message::Kind::Result(info)),
+                        }))
+                        .await;
+                }
+                Err(status) => {
+                    let _ = tx.send(Err(status)).await;
+                }
+            }
         });
 
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
@@ -613,11 +976,42 @@ impl EvalBridge for QuenixService {
             .sessions
             .get(&r.session_id)
             .ok_or_else(|| Status::invalid_argument("unknown session_id"))?;
-        let (kind, url) = match r.source {
-            Some(fetch_source_request::Source::Url(u)) => (PolicyKind::Url, u.url),
-            Some(fetch_source_request::Source::Tarball(t)) => (PolicyKind::Tarball, t.url),
-            Some(fetch_source_request::Source::Nar(n)) => (PolicyKind::Url, n.url),
-            Some(fetch_source_request::Source::Executable(e)) => (PolicyKind::Url, e.url),
+        let name_str = if r.name.is_empty() {
+            "source".to_string()
+        } else {
+            r.name
+        };
+        let sp_name = StorePathName::from_str(&name_str)
+            .map_err(|e| Status::invalid_argument(format!("invalid store path name: {e}")))?;
+
+        let (kind, raw_url, fetch_builder) = match r.source {
+            Some(fetch_source_request::Source::Url(u)) => {
+                let exp_hash = u.expected_hash.as_ref().map(proto_to_nix_hash).transpose()?;
+                (PolicyKind::Url, u.url, FetchSpec::Url(exp_hash))
+            }
+            Some(fetch_source_request::Source::Tarball(t)) => {
+                let exp_sha256 = t
+                    .expected_nar_hash
+                    .as_ref()
+                    .map(proto_to_sha256_bytes)
+                    .transpose()?;
+                (PolicyKind::Tarball, t.url, FetchSpec::Tarball(exp_sha256))
+            }
+            Some(fetch_source_request::Source::Nar(n)) => {
+                let hash = n
+                    .expected_nar_hash
+                    .as_ref()
+                    .ok_or_else(|| Status::invalid_argument("NarFetch requires expected_nar_hash"))?;
+                let nix_hash = proto_to_nix_hash(hash)?;
+                (PolicyKind::Url, n.url, FetchSpec::Nar(nix_hash))
+            }
+            Some(fetch_source_request::Source::Executable(e)) => {
+                let hash = e.expected_nar_hash.as_ref().ok_or_else(|| {
+                    Status::invalid_argument("ExecutableFetch requires expected_nar_hash")
+                })?;
+                let nix_hash = proto_to_nix_hash(hash)?;
+                (PolicyKind::Url, e.url, FetchSpec::Executable(nix_hash))
+            }
             Some(fetch_source_request::Source::Git(_)) => {
                 return Err(Status::unimplemented(
                     "fetchGit backend not yet wired in quenixd",
@@ -626,33 +1020,39 @@ impl EvalBridge for QuenixService {
             None => return Err(Status::invalid_argument("missing fetch source")),
         };
 
-        let (store_dir, url, converted, hashed_mirrors) = {
+        let (final_url_str, converted, hashed_mirrors, scheduler) = {
             let s = session.read();
-            let (final_url, converted) = match evaluate_policy(&s.source_policies, kind, &url) {
-                PolicyDecision::Allow => (url, false),
+            let (final_url, converted) = match evaluate_policy(&s.source_policies, kind, &raw_url) {
+                PolicyDecision::Allow => (raw_url, false),
                 PolicyDecision::Deny { reason } => {
-                    return Err(crate::errors::policy_denied(kind, &url, &reason));
+                    return Err(crate::errors::policy_denied(kind, &raw_url, &reason));
                 }
                 PolicyDecision::Convert { new_identifier } => (new_identifier, true),
             };
-            (s.store_dir.clone(), final_url, converted, s.hashed_mirrors.clone())
+            (final_url, converted, s.hashed_mirrors.clone(), s.scheduler.clone())
         };
 
-        let name = if r.name.is_empty() {
-            "source".to_string()
-        } else {
-            r.name
-        };
-        let digest = Sha256::digest(url.as_bytes());
-        let hash_prefix = &HEXLOWER.encode(&digest)[..32];
-        let store_path = format!("{store_dir}/{hash_prefix}-{name}");
+        let parsed_url = Url::parse(&final_url_str)
+            .map_err(|e| Status::invalid_argument(format!("invalid URL: {e}")))?;
 
-        if r.allow_lazy {
-            session
-                .write()
-                .known_fetches
-                .insert(store_path.clone(), redact_url(&url));
-        }
+        let fetch = match fetch_builder {
+            FetchSpec::Url(exp_hash) => Fetch::URL {
+                url: parsed_url,
+                exp_hash,
+            },
+            FetchSpec::Tarball(exp_nar_sha256) => Fetch::Tarball {
+                url: parsed_url,
+                exp_nar_sha256,
+            },
+            FetchSpec::Nar(hash) => Fetch::NAR {
+                url: parsed_url,
+                hash,
+            },
+            FetchSpec::Executable(hash) => Fetch::Executable {
+                url: parsed_url,
+                hash,
+            },
+        };
 
         let mut metadata = HashMap::new();
         if converted {
@@ -662,11 +1062,64 @@ impl EvalBridge for QuenixService {
             metadata.insert("hashed_mirrors".to_string(), hashed_mirrors.join(","));
         }
 
-        Ok(Response::new(FetchSourceResponse {
-            store_path,
-            deferred: r.allow_lazy,
-            metadata,
-        }))
+        // Lazy registration when expected hash is known upfront.
+        if r.allow_lazy {
+            if let Some(sp) = fetch.store_path(sp_name) {
+                let sp_abs = sp.to_absolute_path();
+                scheduler.known_paths.write().add_fetch(fetch, sp_name);
+                session
+                    .write()
+                    .known_fetches
+                    .insert(sp_abs.clone(), redact_url(&final_url_str));
+                return Ok(Response::new(FetchSourceResponse {
+                    store_path: sp_abs,
+                    deferred: true,
+                    metadata,
+                }));
+            }
+        }
+
+        // Eager fetch and persist via `snix-build-glue`'s `Fetcher`.
+        self.emit_event(OperationEvent {
+            session_id: r.session_id.clone(),
+            store_path: name_str.clone(),
+            stage: OperationStage::Fetching as i32,
+            cached: false,
+            current: 0,
+            total: 1,
+            timestamp: None,
+            message: format!("fetching {}", redact_url(&final_url_str)),
+        });
+
+        match scheduler.fetcher.ingest_and_persist(sp_name, fetch).await {
+            Ok((sp, _path_info)) => {
+                let sp_abs = sp.to_absolute_path();
+                self.emit_event(OperationEvent {
+                    session_id: r.session_id,
+                    store_path: sp_abs.clone(),
+                    stage: OperationStage::Completed as i32,
+                    cached: false,
+                    current: 1,
+                    total: 1,
+                    timestamp: None,
+                    message: "fetch completed".to_string(),
+                });
+                Ok(Response::new(FetchSourceResponse {
+                    store_path: sp_abs,
+                    deferred: false,
+                    metadata,
+                }))
+            }
+            Err(FetcherError::HashMismatch(boxed)) => {
+                let (url, expected, actual) = *boxed;
+                Err(crate::errors::hash_mismatch(
+                    url.as_str(),
+                    Some(nix_hash_to_proto(&expected)),
+                    Some(nix_hash_to_proto(&actual)),
+                ))
+            }
+            Err(e) => Err(Status::internal(format!("fetch failed: {e}"))),
+        }
     }
 
     async fn register_derivation(
@@ -678,7 +1131,7 @@ impl EvalBridge for QuenixService {
             .sessions
             .get(&r.session_id)
             .ok_or_else(|| Status::invalid_argument("unknown session_id"))?;
-        let store_dir = {
+        let (store_dir, scheduler) = {
             let s = session.read();
             if let PolicyDecision::Deny { reason } =
                 evaluate_policy(&s.source_policies, PolicyKind::Derivation, &r.name)
@@ -689,18 +1142,25 @@ impl EvalBridge for QuenixService {
                     &reason,
                 ));
             }
-            s.store_dir.clone()
+            (s.store_dir.clone(), s.scheduler.clone())
         };
 
-        // Prefer real `nix-compat` ATerm parsing, validation, and derivation path calculation.
+        // Parse and register real ATerm derivation into `BuildScheduler::known_paths`.
         let (drv_path, outputs, hdm_opt) = if let Ok(unverified) =
             nix_compat::derivation::UnverifiedDerivation::from_aterm_bytes(&r.aterm_bytes)
         {
-            let drv_name = nix_compat::store_path::StorePathName::from_str(&r.name)
+            let drv_name = StorePathName::from_str(&r.name)
                 .map_err(|e| Status::invalid_argument(format!("invalid derivation name: {e}")))?;
+
+            let mut outputs = HashMap::new();
+            for (out_name, sp) in unverified.outputs().iter() {
+                outputs.insert(out_name.to_string(), sp.to_absolute_path());
+            }
+
             let drv_sp = unverified
                 .calculate_derivation_path(drv_name)
                 .map_err(|e| Status::invalid_argument(format!("invalid derivation: {e}")))?;
+
             let hdm = {
                 let s = session.read();
                 unverified
@@ -709,15 +1169,20 @@ impl EvalBridge for QuenixService {
                     }))
                     .ok()
             };
-            let mut outputs = HashMap::new();
-            for (out_name, sp) in unverified.outputs().iter() {
-                outputs.insert(out_name.to_string(), sp.to_absolute_path());
+
+            if let Err(e) = scheduler
+                .known_paths
+                .write()
+                .add_derivation(drv_name, unverified.into_parts().0)
+            {
+                tracing::debug!(drv = %r.name, error = %e, "could not verify derivation in KnownPaths yet");
             }
+
             (drv_sp.to_absolute_path(), outputs, hdm)
         } else {
             // Backwards-compatible fallback for non-ATerm test payloads.
             let digest = Sha256::digest(&r.aterm_bytes);
-            let hash_prefix = &HEXLOWER.encode(&digest)[..32];
+            let hash_prefix = &data_encoding::HEXLOWER.encode(&digest)[..32];
             let drv_path = format!("{store_dir}/{hash_prefix}-{}.drv", r.name);
             let out_path = format!("{store_dir}/{hash_prefix}-{}", r.name);
             let mut outputs = HashMap::new();
@@ -743,39 +1208,148 @@ impl EvalBridge for QuenixService {
         req: Request<RealizeStorePathsRequest>,
     ) -> Result<Response<Self::RealizeStorePathsStream>, Status> {
         let r = req.into_inner();
-        if self.sessions.get(&r.session_id).is_none() {
-            return Err(Status::invalid_argument("unknown session_id"));
-        }
+        let scheduler = self.session_scheduler(&r.session_id)?;
+        let svc = self.clone();
 
         let (tx, rx) = mpsc::channel(16);
         tokio::spawn(async move {
-            for store_path in r.store_paths {
-                let queued = RealizeUpdate {
-                    kind: Some(realize_update::Kind::Event(OperationEvent {
-                        session_id: r.session_id.clone(),
-                        store_path: store_path.clone(),
-                        stage: OperationStage::Queued as i32,
-                        cached: false,
-                        current: 0,
-                        total: 1,
-                        timestamp: None,
-                        message: "queued for realization".to_string(),
-                    })),
+            for store_path_str in r.store_paths {
+                let queued = OperationEvent {
+                    session_id: r.session_id.clone(),
+                    store_path: store_path_str.clone(),
+                    stage: OperationStage::Queued as i32,
+                    cached: false,
+                    current: 0,
+                    total: 1,
+                    timestamp: None,
+                    message: "queued for realization".to_string(),
                 };
-                if tx.send(Ok(queued)).await.is_err() {
+                svc.emit_event(queued.clone());
+                if tx
+                    .send(Ok(RealizeUpdate {
+                        kind: Some(realize_update::Kind::Event(queued)),
+                    }))
+                    .await
+                    .is_err()
+                {
                     return;
                 }
-                let done = RealizeUpdate {
-                    kind: Some(realize_update::Kind::Completed(StorePathInfo {
-                        store_path,
-                        nar_sha256: Bytes::new(),
-                        nar_size: 0,
-                        references: Vec::new(),
-                        deriver: String::new(),
-                    })),
+
+                let sp = match StorePath::from_absolute_path(store_path_str.as_bytes()) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = tx
+                            .send(Err(Status::invalid_argument(format!(
+                                "invalid store path '{store_path_str}': {e}"
+                            ))))
+                            .await;
+                        if !r.keep_going {
+                            return;
+                        }
+                        continue;
+                    }
                 };
-                if tx.send(Ok(done)).await.is_err() {
-                    return;
+
+                let was_cached = scheduler
+                    .path_info_service
+                    .has(*sp.digest())
+                    .await
+                    .unwrap_or(false);
+
+                match scheduler.realize_store_path(&sp.as_ref()).await {
+                    Ok(Some(info)) => {
+                        let ev = OperationEvent {
+                            session_id: r.session_id.clone(),
+                            store_path: store_path_str.clone(),
+                            stage: if was_cached {
+                                OperationStage::Cached as i32
+                            } else {
+                                OperationStage::Completed as i32
+                            },
+                            cached: was_cached,
+                            current: 1,
+                            total: 1,
+                            timestamp: None,
+                            message: if was_cached {
+                                "cache hit".to_string()
+                            } else {
+                                "realized".to_string()
+                            },
+                        };
+                        svc.emit_event(ev.clone());
+                        let _ = tx
+                            .send(Ok(RealizeUpdate {
+                                kind: Some(realize_update::Kind::Event(ev)),
+                            }))
+                            .await;
+                        let done = RealizeUpdate {
+                            kind: Some(realize_update::Kind::Completed(StorePathInfo {
+                                store_path: info.store_path.to_absolute_path(),
+                                nar_sha256: Bytes::copy_from_slice(&info.nar_sha256),
+                                nar_size: info.nar_size,
+                                references: info
+                                    .references
+                                    .iter()
+                                    .map(|p| p.to_absolute_path())
+                                    .collect(),
+                                deriver: info
+                                    .deriver
+                                    .map(|d| d.to_absolute_path())
+                                    .unwrap_or_default(),
+                            })),
+                        };
+                        if tx.send(Ok(done)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Ok(None) => {
+                        let ev = OperationEvent {
+                            session_id: r.session_id.clone(),
+                            store_path: store_path_str.clone(),
+                            stage: OperationStage::Failed as i32,
+                            cached: false,
+                            current: 0,
+                            total: 1,
+                            timestamp: None,
+                            message: "unknown store path".to_string(),
+                        };
+                        svc.emit_event(ev.clone());
+                        let _ = tx
+                            .send(Ok(RealizeUpdate {
+                                kind: Some(realize_update::Kind::Event(ev)),
+                            }))
+                            .await;
+                        if !r.keep_going {
+                            let _ = tx
+                                .send(Err(Status::not_found(format!(
+                                    "unknown store path: {store_path_str}"
+                                ))))
+                                .await;
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        let ev = OperationEvent {
+                            session_id: r.session_id.clone(),
+                            store_path: store_path_str.clone(),
+                            stage: OperationStage::Failed as i32,
+                            cached: false,
+                            current: 0,
+                            total: 1,
+                            timestamp: None,
+                            message: e.to_string(),
+                        };
+                        svc.emit_event(ev.clone());
+                        let _ = tx
+                            .send(Ok(RealizeUpdate {
+                                kind: Some(realize_update::Kind::Event(ev)),
+                            }))
+                            .await;
+                        if !r.keep_going {
+                            let _ = tx.send(Err(Status::aborted(e.to_string()))).await;
+                            return;
+                        }
+                    }
                 }
             }
         });
@@ -805,26 +1379,57 @@ impl Control for QuenixService {
         &self,
         _req: Request<DiskUsageRequest>,
     ) -> Result<Response<DiskUsageResponse>, Status> {
-        let size = self.sessions.tracked_store_bytes();
-        let records = if size > 0 {
-            vec![quenix_proto::control::v1::UsageRecord {
-                store_path: "session-store-files".to_string(),
-                size,
-                in_use: self.sessions.active_root_count() > 0,
-                created_at: None,
-                last_used_at: None,
-                record_type: "source".to_string(),
-            }]
-        } else {
-            Vec::new()
-        };
+        let mut stream = self.sessions.services().path_info_service.list();
+        let mut records = Vec::new();
+        while let Some(item) = stream.next().await {
+            if let Ok(info) = item {
+                let sp = info.store_path.to_absolute_path();
+                records.push(UsageRecord {
+                    in_use: self.sessions.is_rooted(&sp),
+                    record_type: if info.deriver.is_some() {
+                        "derivation-output".to_string()
+                    } else {
+                        "source".to_string()
+                    },
+                    store_path: sp,
+                    size: info.nar_size,
+                    created_at: None,
+                    last_used_at: None,
+                });
+            }
+        }
         Ok(Response::new(DiskUsageResponse { records }))
     }
 
-    type PruneStream = BoxStream<quenix_proto::control::v1::UsageRecord>;
+    type PruneStream = BoxStream<UsageRecord>;
 
-    async fn prune(&self, _req: Request<PruneRequest>) -> Result<Response<Self::PruneStream>, Status> {
-        let (_tx, rx) = mpsc::channel(1);
+    async fn prune(
+        &self,
+        _req: Request<PruneRequest>,
+    ) -> Result<Response<Self::PruneStream>, Status> {
+        let svc = self.clone();
+        let (tx, rx) = mpsc::channel(16);
+        tokio::spawn(async move {
+            let mut stream = svc.sessions.services().path_info_service.list();
+            while let Some(item) = stream.next().await {
+                if let Ok(info) = item {
+                    let sp = info.store_path.to_absolute_path();
+                    if !svc.sessions.is_rooted(&sp) {
+                        let rec = UsageRecord {
+                            store_path: sp,
+                            size: info.nar_size,
+                            in_use: false,
+                            created_at: None,
+                            last_used_at: None,
+                            record_type: "prunable".to_string(),
+                        };
+                        if tx.send(Ok(rec)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
 
@@ -850,9 +1455,27 @@ impl Control for QuenixService {
 
     async fn watch_status(
         &self,
-        _req: Request<WatchStatusRequest>,
+        req: Request<WatchStatusRequest>,
     ) -> Result<Response<Self::WatchStatusStream>, Status> {
-        let (_tx, rx) = mpsc::channel(1);
+        let filter_session = req.into_inner().session_id;
+        let mut rx_broadcast = self.events_tx.subscribe();
+        let (tx, rx) = mpsc::channel(32);
+        tokio::spawn(async move {
+            loop {
+                match rx_broadcast.recv().await {
+                    Ok(ev) => {
+                        if !filter_session.is_empty() && ev.session_id != filter_session {
+                            continue;
+                        }
+                        if tx.send(Ok(ev)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
 
@@ -868,65 +1491,9 @@ impl Control for QuenixService {
     }
 }
 
-fn std_to_proto_file_type(ft: std::fs::FileType) -> ProtoFileType {
-    if ft.is_file() {
-        ProtoFileType::Regular
-    } else if ft.is_dir() {
-        ProtoFileType::Directory
-    } else if ft.is_symlink() {
-        ProtoFileType::Symlink
-    } else {
-        ProtoFileType::Unknown
-    }
-}
-
-fn hash_file_bytes(algo: HashAlgo, reader: &mut dyn Read) -> Result<Bytes, Status> {
-    let mut buf = [0u8; 8192];
-    match algo {
-        HashAlgo::Sha256 => {
-            let mut h = Sha256::new();
-            loop {
-                let n = reader.read(&mut buf).map_err(|e| Status::internal(e.to_string()))?;
-                if n == 0 {
-                    break;
-                }
-                h.update(&buf[..n]);
-            }
-            Ok(Bytes::copy_from_slice(&h.finalize()))
-        }
-        HashAlgo::Sha512 => {
-            let mut h = Sha512::new();
-            loop {
-                let n = reader.read(&mut buf).map_err(|e| Status::internal(e.to_string()))?;
-                if n == 0 {
-                    break;
-                }
-                h.update(&buf[..n]);
-            }
-            Ok(Bytes::copy_from_slice(&h.finalize()))
-        }
-        HashAlgo::Sha1 => {
-            let mut h = Sha1::new();
-            loop {
-                let n = reader.read(&mut buf).map_err(|e| Status::internal(e.to_string()))?;
-                if n == 0 {
-                    break;
-                }
-                h.update(&buf[..n]);
-            }
-            Ok(Bytes::copy_from_slice(&h.finalize()))
-        }
-        HashAlgo::Md5 => {
-            let mut h = Md5::new();
-            loop {
-                let n = reader.read(&mut buf).map_err(|e| Status::internal(e.to_string()))?;
-                if n == 0 {
-                    break;
-                }
-                h.update(&buf[..n]);
-            }
-            Ok(Bytes::copy_from_slice(&h.finalize()))
-        }
-        _ => Err(Status::invalid_argument("unsupported hash algorithm")),
-    }
+enum FetchSpec {
+    Url(Option<NixHash>),
+    Tarball(Option<[u8; 32]>),
+    Nar(NixHash),
+    Executable(NixHash),
 }

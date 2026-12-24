@@ -1,4 +1,4 @@
-//! Per-session state owned exclusively by `quenixd` (`KnownPaths`, policies, roots).
+//! Per-session state owned exclusively by `quenixd` (`KnownPaths`, scheduler, policies, roots).
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -10,10 +10,28 @@ use nix_compat::nixhash::Sha256 as NixSha256;
 use parking_lot::RwLock;
 use quenix_proto::common::v1::SourcePolicy;
 use quenix_proto::eval::v1::CreateSessionRequest;
+use snix_build::buildservice::BuildService;
+use snix_build_glue::scheduler::BuildScheduler;
+use snix_castore::blob_engine::BlobEngine;
+use snix_castore::directoryservice::DirectoryService;
+use snix_store::nar::NarCalculationService;
+use snix_store::pathinfoservice::PathInfoService;
+use url::Url;
 use uuid::Uuid;
 
+/// Shared daemon-level store and build services reused across all sessions.
+#[derive(Clone)]
+pub struct DaemonServices {
+    pub blob_engine: Arc<dyn BlobEngine>,
+    pub directory_service: Arc<dyn DirectoryService>,
+    pub path_info_service: Arc<dyn PathInfoService>,
+    pub nar_calculation_service: Arc<dyn NarCalculationService>,
+    pub build_service: Arc<dyn BuildService>,
+    pub max_concurrent_jobs: usize,
+    pub max_concurrent_fetches: usize,
+}
+
 /// Isolated state for a single evaluation session.
-#[derive(Debug)]
 pub struct EvalSession {
     pub session_id: String,
     pub pure: bool,
@@ -22,27 +40,39 @@ pub struct EvalSession {
     pub allowed_roots: Vec<PathBuf>,
     pub hashed_mirrors: Vec<String>,
     pub source_policies: Vec<SourcePolicy>,
-    /// Registered derivations (`drv_path` -> raw ATerm/JSON bytes).
+    /// Per-session `BuildScheduler` owning isolated `KnownPaths` and `Fetcher`.
+    pub scheduler: Arc<BuildScheduler>,
+    /// Raw ATerm/JSON bytes for registered derivations (`drv_path` -> bytes).
     pub known_derivations: HashMap<String, Bytes>,
     /// Hash Derivation Modulo cache (`drv_path` -> HDM SHA-256).
     pub known_hdm: HashMap<String, NixSha256>,
     /// Registered lazy fetches (`store_path` -> redacted source URL).
     pub known_fetches: HashMap<String, String>,
-    /// In-memory store file contents written via `WriteTextToStore` (for `toFile` -> `readFile`).
+    /// In-memory store file cache for `WriteTextToStore` (for fast `toFile` -> `readFile`).
     pub store_files: HashMap<String, Bytes>,
 }
 
 /// Thread-safe registry of active [`EvalSession`]s and daemon-level GC roots.
-#[derive(Debug, Default, Clone)]
+#[derive(Clone)]
 pub struct SessionManager {
     sessions: Arc<RwLock<HashMap<String, Arc<RwLock<EvalSession>>>>>,
     temp_roots: Arc<RwLock<HashSet<String>>>,
     indirect_roots: Arc<RwLock<HashMap<String, PathBuf>>>,
+    services: DaemonServices,
 }
 
 impl SessionManager {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(services: DaemonServices) -> Self {
+        Self {
+            sessions: Arc::new(RwLock::new(HashMap::new())),
+            temp_roots: Arc::new(RwLock::new(HashSet::new())),
+            indirect_roots: Arc::new(RwLock::new(HashMap::new())),
+            services,
+        }
+    }
+
+    pub fn services(&self) -> &DaemonServices {
+        &self.services
     }
 
     pub fn create(&self, req: CreateSessionRequest) -> Arc<RwLock<EvalSession>> {
@@ -73,6 +103,23 @@ impl SessionManager {
             .map(PathBuf::from)
             .collect();
 
+        let mirror_urls: Vec<Url> = req
+            .hashed_mirrors
+            .iter()
+            .filter_map(|m| Url::parse(m).ok())
+            .collect();
+
+        let scheduler = Arc::new(BuildScheduler::new(
+            self.services.blob_engine.clone(),
+            self.services.directory_service.clone(),
+            self.services.path_info_service.clone(),
+            self.services.nar_calculation_service.clone(),
+            self.services.build_service.clone(),
+            mirror_urls,
+            self.services.max_concurrent_jobs,
+            self.services.max_concurrent_fetches,
+        ));
+
         let session = Arc::new(RwLock::new(EvalSession {
             session_id: session_id.clone(),
             pure: req.pure,
@@ -81,6 +128,7 @@ impl SessionManager {
             allowed_roots,
             hashed_mirrors: req.hashed_mirrors,
             source_policies: req.source_policies,
+            scheduler,
             known_derivations: HashMap::new(),
             known_hdm: HashMap::new(),
             known_fetches: HashMap::new(),
@@ -109,6 +157,11 @@ impl SessionManager {
         self.indirect_roots.write().insert(store_path, link_path);
     }
 
+    pub fn is_rooted(&self, store_path: &str) -> bool {
+        self.temp_roots.read().contains(store_path)
+            || self.indirect_roots.read().contains_key(store_path)
+    }
+
     pub fn find_store_file(&self, path: &str) -> Option<Bytes> {
         let sessions = self.sessions.read();
         for s in sessions.values() {
@@ -117,17 +170,5 @@ impl SessionManager {
             }
         }
         None
-    }
-
-    pub fn tracked_store_bytes(&self) -> u64 {
-        let sessions = self.sessions.read();
-        sessions
-            .values()
-            .map(|s| s.read().store_files.values().map(|b| b.len() as u64).sum::<u64>())
-            .sum()
-    }
-
-    pub fn active_root_count(&self) -> usize {
-        self.temp_roots.read().len() + self.indirect_roots.read().len()
     }
 }

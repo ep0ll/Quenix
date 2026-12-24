@@ -20,6 +20,12 @@ rust-version = "1.95.0"
 snix-eval = { path = "../snix/snix/eval", default-features = false }
 nix-compat = { path = "../snix/snix/nix-compat", default-features = false, features = ["flakeref"] }
 
+# Privileged daemon store/build crates (used ONLY by `quenixd`, never by evaluator crates).
+snix-castore = { path = "../snix/snix/castore" }
+snix-store = { path = "../snix/snix/store", default-features = false, features = [] }
+snix-build = { path = "../snix/snix/build" }
+snix-build-glue = { path = "../snix/snix/build-glue" }
+
 # Protobuf & gRPC (aligned with snix/snix/Cargo.toml versions)
 bytes = "1.7.1"
 bstr = "1.10.0"
