@@ -316,6 +316,10 @@ impl EvalIO for GrpcEvalIO {
 
         resp.found.then(|| OsString::from_vec(resp.value.to_vec()))
     }
+
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+        GrpcEvalIO::canonicalize(self, path)
+    }
 }
 
 pub(crate) fn path_to_bytes(path: &Path) -> Bytes {

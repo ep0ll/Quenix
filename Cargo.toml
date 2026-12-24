@@ -7,6 +7,7 @@ members = [
     "crates/quenix-eval",
     "crates/quenixd",
 ]
+exclude = ["deps/snix"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,16 +16,16 @@ license = "MIT"
 rust-version = "1.95.0"
 
 [workspace.dependencies]
-# Core Nix language crates from the sibling snix workspace.
+# Core Nix language crates from the `deps/snix` submodule (`https://github.com/ep0ll/snix.git`).
 # `default-features = false` excludes `feature = "impure"` (`StdIO`) and store/network deps at compile time.
-snix-eval = { path = "../snix/snix/eval", default-features = false }
-nix-compat = { path = "../snix/snix/nix-compat", default-features = false, features = ["flakeref"] }
+snix-eval = { path = "deps/snix/snix/eval", default-features = false }
+nix-compat = { path = "deps/snix/snix/nix-compat", default-features = false, features = ["flakeref"] }
 
 # Privileged daemon store/build crates (used ONLY by `quenixd`, never by evaluator crates).
-snix-castore = { path = "../snix/snix/castore" }
-snix-store = { path = "../snix/snix/store", default-features = false, features = [] }
-snix-build = { path = "../snix/snix/build" }
-snix-build-glue = { path = "../snix/snix/build-glue" }
+snix-castore = { path = "deps/snix/snix/castore" }
+snix-store = { path = "deps/snix/snix/store", default-features = false, features = [] }
+snix-build = { path = "deps/snix/snix/build" }
+snix-build-glue = { path = "deps/snix/snix/build-glue" }
 
 # Protobuf & gRPC (aligned with snix/snix/Cargo.toml versions)
 bytes = "1.7.1"

@@ -37,7 +37,7 @@ pub fn evaluate_nix(
         // Reuse snix-glue's exact `builtins.derivation` Nix wrapper around `derivationStrict`.
         .add_src_builtin(
             "derivation",
-            include_str!("../../../../snix/snix/glue/src/builtins/derivation.nix"),
+            include_str!("../../../deps/snix/snix/glue/src/builtins/derivation.nix"),
         )
         .build();
 

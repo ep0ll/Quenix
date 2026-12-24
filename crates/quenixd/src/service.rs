@@ -73,7 +73,7 @@ type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'stati
 
 const COREPKGS_FETCHURL_PATH: &str = "/__corepkgs__/fetchurl.nix";
 const COREPKGS_FETCHURL_NIX: &[u8] =
-    include_bytes!("../../../../snix/snix/glue/src/fetchurl.nix");
+    include_bytes!("../../../deps/snix/snix/glue/src/fetchurl.nix");
 
 /// Core gRPC service implementing both `EvalBridge` and `Control`.
 #[derive(Clone)]

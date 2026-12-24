@@ -1,0 +1,4 @@
+[submodule "deps/snix"]
+	path = deps/snix
+	url = https://github.com/ep0ll/snix.git
+	branch = quenix-eval-io-canonicalize
