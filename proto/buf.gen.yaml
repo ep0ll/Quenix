@@ -1,12 +1,10 @@
 version: v1
-# Note: in Cargo/Nix builds, `crates/quenix-proto/build.rs` runs
-# `tonic_prost_build` directly (matching snix/castore, snix/store, snix/build).
 plugins:
   - plugin: buf.build/community/neoeinstein-prost:v0.5.0
-    out: ../crates/quenix-proto/src/gen
+    out: ./gen/rust
     opt:
       - bytes=.
   - plugin: buf.build/community/neoeinstein-tonic:v0.5.0
-    out: ../crates/quenix-proto/src/gen
+    out: ./gen/rust
     opt:
       - compile_well_known_types=false
