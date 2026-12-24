@@ -3,6 +3,8 @@ mod policy;
 mod service;
 mod session;
 mod store_helpers;
+#[cfg(test)]
+mod e2e_tests;
 
 use std::net::SocketAddr;
 

@@ -37,3 +37,8 @@ tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
 walkdir.workspace = true
+
+[dev-dependencies]
+quenix-eval-client = { path = "../quenix-eval-client" }
+hyper-util = "0.1.7"
+tower = "0.4.13"

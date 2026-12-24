@@ -2151,13 +2151,20 @@ impl Control for QuenixService {
         }
 
         if let Some(cahash) = &ca {
-            let actual_path = build_ca_path(
-                store_path.name(),
-                cahash.mode() == CAHashMode::Nar,
-                &cahash.hash(),
-                references.iter().map(|p| p.as_ref()),
-                false,
-            );
+            let actual_path = match cahash {
+                CAHash::Text(content_digest) => build_text_path_from_content_digest(
+                    store_path.name(),
+                    *content_digest,
+                    references.iter().map(|p| p.as_ref()),
+                ),
+                other => build_ca_path(
+                    store_path.name(),
+                    other.mode() == CAHashMode::Nar,
+                    &other.hash(),
+                    references.iter().map(|p| p.as_ref()),
+                    false,
+                ),
+            };
             if actual_path != store_path.as_ref() {
                 return Err(Status::invalid_argument(format!(
                     "CA store path mismatch: expected {}, computed {}",
