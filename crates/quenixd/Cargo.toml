@@ -1,0 +1,31 @@
+[package]
+name = "quenixd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "quenixd"
+path = "src/main.rs"
+
+[dependencies]
+bytes.workspace = true
+clap.workspace = true
+data-encoding.workspace = true
+futures.workspace = true
+md-5.workspace = true
+parking_lot.workspace = true
+prost-types.workspace = true
+quenix-proto = { path = "../quenix-proto" }
+regex.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+walkdir.workspace = true

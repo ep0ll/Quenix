@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+
+members = [
+    "crates/quenix-proto",
+    "crates/quenix-eval-client",
+    "crates/quenix-eval",
+    "crates/quenixd",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.95.0"
+
+[workspace.dependencies]
+# Core Nix language crate from the sibling snix workspace.
+# `default-features = false` excludes `feature = "impure"` (`StdIO`) at compile time.
+snix-eval = { path = "../snix/snix/eval", default-features = false }
+
+# Protobuf & gRPC (aligned with snix/snix/Cargo.toml versions)
+bytes = "1.7.1"
+bstr = "1.10.0"
+clap = { version = "4.5.16", features = ["derive", "env"] }
+data-encoding = "2.7.0"
+futures = "0.3.30"
+md-5 = "0.10.6"
+parking_lot = "0.12.3"
+prost = "0.14.3"
+prost-types = "0.14.3"
+regex = "1.10.6"
+serde_json = "^1.0.130"
+sha1 = "0.10.6"
+sha2 = "0.10.8"
+thiserror = "2.0"
+tokio = { version = "1.39.3", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "fs", "io-util"] }
+tokio-stream = "0.1.15"
+tonic = { version = "0.14.5", features = ["transport"] }
+tonic-prost = "0.14.5"
+tracing = "0.1.40"
+tracing-subscriber = "0.3.18"
+url = "2.5.2"
+uuid = { version = "1.11", features = ["v4"] }
+walkdir = "2.5.0"
