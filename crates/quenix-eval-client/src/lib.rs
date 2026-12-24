@@ -15,6 +15,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use bstr::ByteSlice;
 use genawaiter::rc::Gen;
 use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
