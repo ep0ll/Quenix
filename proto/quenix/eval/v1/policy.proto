@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: MIT
+// Modeled after BuildKit's sourcepolicy/pb/policy.proto, adapted for Nix evaluation.
+
+syntax = "proto3";
+
+package quenix.eval.v1;
+
+option go_package = "quenix.dev/proto/eval/v1;evalv1";
+
+// SourcePolicy is a list of rules evaluated by quenixd before executing any
+// non-sandboxed operation requested by the evaluator (HTTP fetch, git fetch,
+// tarball fetch, host filesystem access, or env var lookup).
+message SourcePolicy {
+  int64 version = 1; // Currently 1
+  repeated PolicyRule rules = 2;
+}
+
+message PolicyRule {
+  PolicyAction action = 1;
+  PolicySelector selector = 2;
+  PolicyUpdate update = 3;
+}
+
+enum PolicyAction {
+  POLICY_ACTION_UNSPECIFIED = 0;
+  POLICY_ACTION_ALLOW = 1;
+  POLICY_ACTION_DENY = 2;
+  POLICY_ACTION_CONVERT = 3;
+}
+
+enum PolicyKind {
+  POLICY_KIND_UNSPECIFIED = 0;
+  POLICY_KIND_URL = 1;      // fetchurl, NAR, Executable
+  POLICY_KIND_TARBALL = 2;  // fetchTarball
+  POLICY_KIND_GIT = 3;      // fetchGit
+  POLICY_KIND_FS_READ = 4;  // pathExists, readDir, readFile, readFileType, hashFile
+  POLICY_KIND_FS_IMPORT = 5;// import_path, builtins.path, filterSource
+  POLICY_KIND_ENV = 6;      // builtins.getEnv
+  POLICY_KIND_DERIVATION = 7; // builtins.derivationStrict / realize
+}
+
+enum MatchType {
+  MATCH_TYPE_WILDCARD = 0;
+  MATCH_TYPE_EXACT = 1;
+  MATCH_TYPE_REGEX = 2;
+}
+
+message PolicySelector {
+  PolicyKind kind = 1;
+  string identifier = 2; // URL, repo URI, absolute path prefix, or env var name
+  MatchType match_type = 3;
+  repeated AttrConstraint constraints = 4;
+}
+
+message AttrConstraint {
+  string key = 1;
+  string value = 2;
+  AttrMatch condition = 3;
+}
+
+enum AttrMatch {
+  ATTR_MATCH_EQUAL = 0;
+  ATTR_MATCH_NOT_EQUAL = 1;
+  ATTR_MATCH_MATCHES = 2;
+}
+
+// PolicyUpdate allows rewriting a source identifier or attrs when action == CONVERT
+// (e.g., redirecting a GitHub URL to an internal mirror).
+message PolicyUpdate {
+  string identifier = 1;
+  map<string, string> attrs = 2;
+}

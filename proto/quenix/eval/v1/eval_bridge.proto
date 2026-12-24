@@ -1,0 +1,372 @@
+// SPDX-License-Identifier: MIT
+// EvalBridge: gRPC boundary separating the sandboxed Nix evaluator (snix-eval)
+// from all privileged/non-sandboxed operations executed by quenixd.
+//
+// Design parallels BuildKit's frontend/gateway/pb/gateway.proto (LLBBridge).
+
+syntax = "proto3";
+
+package quenix.eval.v1;
+
+import "google/protobuf/timestamp.proto";
+import "quenix/eval/v1/policy.proto";
+
+option go_package = "quenix.dev/proto/eval/v1;evalv1";
+
+service EvalBridge {
+  // ---- Session lifecycle ----
+  rpc CreateSession(CreateSessionRequest) returns (CreateSessionResponse);
+  rpc CloseSession(CloseSessionRequest) returns (CloseSessionResponse);
+
+  // ---- EvalIO primitives (replaces StdIO & in-process SnixStoreIO) ----
+  rpc PathExists(PathRequest) returns (PathExistsResponse);
+  rpc StatFile(PathRequest) returns (StatFileResponse);
+  rpc ReadDir(PathRequest) returns (ReadDirResponse);
+  rpc OpenFile(OpenFileRequest) returns (stream FileChunk);
+  rpc CanonicalizePath(PathRequest) returns (CanonicalizePathResponse);
+
+  // ---- Environment & clock (replaces direct env::var_os & SystemTime::now) ----
+  rpc GetEnv(GetEnvRequest) returns (GetEnvResponse);
+  rpc GetCurrentTime(GetCurrentTimeRequest) returns (GetCurrentTimeResponse);
+  rpc GetStoreDir(GetStoreDirRequest) returns (GetStoreDirResponse);
+
+  // ---- Store ingestion (replaces import.rs walkdir/blob/pathinfo writes) ----
+  rpc ImportPath(ImportPathRequest) returns (StorePathResponse);
+  rpc WriteTextToStore(WriteTextToStoreRequest) returns (StorePathResponse);
+  // Bidirectional stream for builtins.filterSource and builtins.path { filter = ...; }.
+  // Daemon walks the directory and sends FilterQuery; evaluator runs the Nix closure
+  // and replies with FilterDecision; daemon finishes by sending IngestResult.
+  rpc IngestFilteredPath(stream FilteredIngestClientMessage)
+      returns (stream FilteredIngestServerMessage);
+
+  // ---- Network & repo fetchers (replaces fetchers.rs / BuildScheduler fetcher) ----
+  // Modeled on BuildKit's LLBBridge.ResolveSourceMeta.
+  // Supports lazy registration when expected hash is known upfront.
+  rpc FetchSource(FetchSourceRequest) returns (FetchSourceResponse);
+
+  // ---- Derivation registration & realization (replaces KnownPaths & in-process BuildScheduler) ----
+  // Modeled on BuildKit's LLBBridge.Solve / Evaluate.
+  rpc RegisterDerivation(RegisterDerivationRequest) returns (RegisterDerivationResponse);
+  rpc RealizeStorePaths(RealizeStorePathsRequest) returns (stream RealizeUpdate);
+
+  // ---- Diagnostics ----
+  rpc EmitWarning(EmitWarningRequest) returns (EmitWarningResponse);
+}
+
+// ============================================================================
+// Session messages
+// ============================================================================
+
+message CreateSessionRequest {
+  // If true, enforce pure evaluation (block env, pin time, require hashes/policy).
+  bool pure = 1;
+  // Optional host path prefixes this session is allowed to read/import.
+  repeated string allowed_roots = 2;
+  // Optional hashed mirror URLs overriding daemon defaults.
+  repeated string hashed_mirrors = 3;
+  // Source & filesystem policy rules enforced by quenixd for this session.
+  repeated SourcePolicy source_policies = 4;
+  // Optional fixed timestamp; if unset in pure mode, daemon uses epoch or session start.
+  google.protobuf.Timestamp pinned_time = 5;
+  // Optional explicit store directory override (defaults to "/nix/store").
+  string store_dir = 6;
+}
+
+message CreateSessionResponse {
+  string session_id = 1;
+  string store_dir = 2;
+  int64 current_time_unix = 3;
+}
+
+message CloseSessionRequest {
+  string session_id = 1;
+}
+
+message CloseSessionResponse {}
+
+// ============================================================================
+// EvalIO messages
+// ============================================================================
+
+enum FileType {
+  FILE_TYPE_UNKNOWN = 0;
+  FILE_TYPE_REGULAR = 1;
+  FILE_TYPE_DIRECTORY = 2;
+  FILE_TYPE_SYMLINK = 3;
+}
+
+message PathRequest {
+  string session_id = 1;
+  // Raw OS path bytes (Unix paths are not guaranteed to be valid UTF-8).
+  bytes path = 2;
+  // If true and path refers to a registered derivation/fetch output,
+  // quenixd realizes it automatically (supporting IFD). Defaults to true.
+  bool realize_if_needed = 3;
+}
+
+message PathExistsResponse {
+  bool exists = 1;
+}
+
+message StatFileResponse {
+  FileType file_type = 1;
+  uint64 size = 2;
+  bool executable = 3;
+}
+
+message DirEntry {
+  bytes name = 1;
+  FileType file_type = 2;
+}
+
+message ReadDirResponse {
+  repeated DirEntry entries = 1;
+}
+
+message OpenFileRequest {
+  string session_id = 1;
+  bytes path = 2;
+  uint64 offset = 3;
+  // 0 means read to EOF.
+  uint64 length = 4;
+  bool realize_if_needed = 5;
+}
+
+message FileChunk {
+  bytes data = 1;
+  bool eof = 2;
+}
+
+message CanonicalizePathResponse {
+  bytes canonical_path = 1;
+}
+
+// ============================================================================
+// Environment & clock messages
+// ============================================================================
+
+message GetEnvRequest {
+  string session_id = 1;
+  bytes key = 2;
+}
+
+message GetEnvResponse {
+  bool found = 1;
+  bytes value = 2;
+}
+
+message GetCurrentTimeRequest {
+  string session_id = 1;
+}
+
+message GetCurrentTimeResponse {
+  int64 unix_seconds = 1;
+}
+
+message GetStoreDirRequest {
+  string session_id = 1;
+}
+
+message GetStoreDirResponse {
+  string store_dir = 1;
+}
+
+// ============================================================================
+// Ingestion messages
+// ============================================================================
+
+message ImportPathRequest {
+  string session_id = 1;
+  bytes path = 2;
+  // Optional override for store path name.
+  bytes name = 3;
+  // Mirrors builtins.path recursive flag (default true).
+  bool recursive = 4;
+  // Optional expected SHA-256 digest (32 bytes).
+  bytes expected_sha256 = 5;
+}
+
+message WriteTextToStoreRequest {
+  string session_id = 1;
+  bytes name = 2;
+  bytes content = 3;
+  // Store paths referenced by `content` (from NixContextElement::Plain).
+  repeated string references = 4;
+}
+
+message StorePathResponse {
+  string store_path = 1; // Absolute store path, e.g., /nix/store/...-foo
+  bytes nar_sha256 = 2;
+  uint64 nar_size = 3;
+}
+
+message FilteredIngestClientMessage {
+  oneof kind {
+    StartFilteredIngest start = 1;
+    FilterDecision decision = 2;
+  }
+}
+
+message StartFilteredIngest {
+  string session_id = 1;
+  bytes path = 2;
+  bytes name = 3;
+  bool has_filter = 4;
+  bool recursive = 5;
+  bytes expected_sha256 = 6;
+}
+
+message FilterDecision {
+  uint64 query_id = 1;
+  bool keep = 2;
+}
+
+message FilteredIngestServerMessage {
+  oneof kind {
+    FilterQuery query = 1;
+    StorePathResponse result = 2;
+  }
+}
+
+message FilterQuery {
+  uint64 query_id = 1;
+  bytes path = 2;
+  FileType file_type = 3;
+}
+
+// ============================================================================
+// Fetcher messages
+// ============================================================================
+
+message FetchSourceRequest {
+  string session_id = 1;
+  // Optional store path name (defaults to URL basename or "source").
+  string name = 2;
+  // If true, register fetch lazily when expected hash is known upfront.
+  // If false, fetch and persist immediately.
+  bool allow_lazy = 3;
+
+  oneof source {
+    UrlFetch url = 10;
+    TarballFetch tarball = 11;
+    NarFetch nar = 12;
+    ExecutableFetch executable = 13;
+    GitFetch git = 14;
+  }
+}
+
+message UrlFetch {
+  string url = 1;
+  // Optional expected flat hash in SRI or nixhash format.
+  string expected_hash = 2;
+}
+
+message TarballFetch {
+  string url = 1;
+  // Optional expected NAR SHA-256 (32 bytes).
+  bytes expected_nar_sha256 = 2;
+}
+
+message NarFetch {
+  string url = 1;
+  // Required NAR hash in SRI or nixhash format.
+  string expected_hash = 2;
+}
+
+message ExecutableFetch {
+  string url = 1;
+  // Required NAR hash in SRI or nixhash format.
+  string expected_hash = 2;
+}
+
+message GitFetch {
+  string url = 1;
+  string rev = 2;
+  string ref = 3;
+  bool submodules = 4;
+  bool all_refs = 5;
+  bool shallow = 6;
+  string expected_nar_sha256 = 7;
+}
+
+message FetchSourceResponse {
+  string store_path = 1;
+  bool deferred = 2; // True if registered lazily in KnownPaths instead of fetched now.
+  // Populated for git fetches (e.g., rev, shortRev, lastModified, lastModifiedDate).
+  map<string, string> metadata = 3;
+}
+
+// ============================================================================
+// Derivation registration & realization messages
+// ============================================================================
+
+message RegisterDerivationRequest {
+  string session_id = 1;
+  // Derivation store path name (without hash prefix or .drv suffix).
+  string name = 2;
+  // Serialized Nix derivation in ATerm format.
+  bytes aterm_bytes = 3;
+}
+
+message RegisterDerivationResponse {
+  string drv_path = 1;
+  // Map from output name (e.g., "out", "dev") to absolute output store path.
+  map<string, string> outputs = 2;
+}
+
+message RealizeStorePathsRequest {
+  string session_id = 1;
+  repeated string store_paths = 2;
+  // If true, keep going on independent failures.
+  bool keep_going = 3;
+}
+
+message RealizeUpdate {
+  oneof kind {
+    RealizeProgress progress = 1;
+    RealizeLogChunk log = 2;
+    RealizeCompleted completed = 3;
+    RealizeFailed failed = 4;
+  }
+}
+
+message RealizeProgress {
+  string store_path = 1;
+  string phase = 2; // e.g., "waiting_inputs", "fetching", "building", "cached"
+  uint64 current = 3;
+  uint64 total = 4;
+}
+
+message RealizeLogChunk {
+  string store_path = 1;
+  uint32 stream = 2; // 1 = stdout, 2 = stderr
+  bytes data = 3;
+}
+
+message RealizeCompleted {
+  string store_path = 1;
+  bytes nar_sha256 = 2;
+  uint64 nar_size = 3;
+  repeated string references = 4;
+  string deriver = 5;
+}
+
+message RealizeFailed {
+  string store_path = 1;
+  string message = 2;
+}
+
+// ============================================================================
+// Diagnostics messages
+// ============================================================================
+
+message EmitWarningRequest {
+  string session_id = 1;
+  string kind = 2;
+  string message = 3;
+  string file = 4;
+  uint32 line = 5;
+  uint32 column = 6;
+}
+
+message EmitWarningResponse {}
