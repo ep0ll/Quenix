@@ -25,6 +25,10 @@ use snix_eval::{EvalIO, FileType};
 use tokio::runtime::Handle;
 use tonic::transport::Channel;
 
+const COREPKGS_DIR: &str = "/__corepkgs__";
+const COREPKGS_FETCHURL: &str = "/__corepkgs__/fetchurl.nix";
+const COREPKGS_FETCHURL_SRC: &[u8] = include_bytes!("../../../deps/snix/snix/glue/src/fetchurl.nix");
+
 /// Cached session state returned upfront by `EvalBridge.CreateSession`.
 #[derive(Debug, Clone)]
 pub struct SessionContext {
@@ -127,6 +131,10 @@ impl GrpcEvalIO {
 
     /// Canonicalize a path via `EvalBridge.CanonicalizePath` (seals leaks #2, #3, #6).
     pub fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+        if path.starts_with(COREPKGS_DIR) {
+            return Ok(path.to_path_buf());
+        }
+
         let mut client = self.client_handle();
         let req = PathRequest {
             session_id: self.session.session_id.clone(),
@@ -176,6 +184,10 @@ impl GrpcEvalIO {
 
 impl EvalIO for GrpcEvalIO {
     fn path_exists(&self, path: &Path) -> io::Result<bool> {
+        if path.starts_with(COREPKGS_DIR) {
+            return Ok(true);
+        }
+
         let mut client = self.client_handle();
         let req = PathRequest {
             session_id: self.session.session_id.clone(),
@@ -192,6 +204,10 @@ impl EvalIO for GrpcEvalIO {
     }
 
     fn open(&self, path: &Path) -> io::Result<Box<dyn io::Read>> {
+        if path == Path::new(COREPKGS_FETCHURL) {
+            return Ok(Box::new(Cursor::new(COREPKGS_FETCHURL_SRC)));
+        }
+
         let mut client = self.client_handle();
         let req = OpenFileRequest {
             session_id: self.session.session_id.clone(),
@@ -215,6 +231,10 @@ impl EvalIO for GrpcEvalIO {
     }
 
     fn file_type(&self, path: &Path) -> io::Result<FileType> {
+        if path == Path::new(COREPKGS_FETCHURL) {
+            return Ok(FileType::Regular);
+        }
+
         let mut client = self.client_handle();
         let req = PathRequest {
             session_id: self.session.session_id.clone(),

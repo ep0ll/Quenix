@@ -21,17 +21,46 @@ fn sbpl_escape(s: &str) -> String {
 /// Convert a daemon gRPC endpoint URI into a minimal Seatbelt `network-outbound` rule.
 #[cfg(target_os = "macos")]
 fn seatbelt_ipc_rule(daemon_addr: &str) -> Result<String, String> {
-    if let Some(sock) = daemon_addr.strip_prefix("unix://") {
-        let escaped = sbpl_escape(sock);
-        return Ok(format!(
-            "(allow network-outbound (remote unix-socket (path-literal \"{escaped}\")))"
-        ));
-    }
-    if daemon_addr.starts_with('/') {
-        let escaped = sbpl_escape(daemon_addr);
-        return Ok(format!(
-            "(allow network-outbound (remote unix-socket (path-literal \"{escaped}\")))"
-        ));
+    let unix_sock = daemon_addr
+        .strip_prefix("unix://")
+        .or_else(|| daemon_addr.starts_with('/').then_some(daemon_addr));
+    if let Some(sock) = unix_sock {
+        let mut paths = vec![sock.to_string()];
+        // On macOS `/tmp` is a symlink to `/private/tmp`; Seatbelt evaluates
+        // rules against the resolved path, so allow both forms.
+        let resolved = std::fs::canonicalize(sock)
+            .map(|p| p.to_string_lossy().into_owned())
+            .ok()
+            .or_else(|| sock.strip_prefix("/tmp/").map(|r| format!("/private/tmp/{r}")));
+        if let Some(canon) = resolved
+            && canon != sock
+        {
+            paths.push(canon);
+        }
+
+        let mut rules = Vec::new();
+        for p in &paths {
+            let escaped = sbpl_escape(p);
+            // Allow traversing symlinked parent directories to locate the socket.
+            let mut cur = std::path::Path::new(p).parent();
+            while let Some(dir) = cur {
+                let d = dir.to_string_lossy();
+                if d != "/" && !d.is_empty() {
+                    rules.push(format!(
+                        "(allow file-read-metadata (literal \"{}\"))",
+                        sbpl_escape(&d)
+                    ));
+                }
+                cur = dir.parent();
+            }
+            rules.push(format!(
+                "(allow network-outbound (remote unix-socket (path-literal \"{escaped}\")))"
+            ));
+            rules.push(format!(
+                "(allow file-read-metadata file-write-data (literal \"{escaped}\"))"
+            ));
+        }
+        return Ok(rules.join("\n"));
     }
 
     let stripped = daemon_addr

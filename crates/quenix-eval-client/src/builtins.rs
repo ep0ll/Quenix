@@ -235,18 +235,28 @@ pub fn quenix_builtins(backend: GrpcGlueBackend) -> Vec<(&'static str, Value)> {
                 let path_val = attrs.select_required("path")?.clone();
                 let path = coerce_path_arg(&co, path_val).await?;
                 let name = match attrs.select("name") {
-                    Some(v) => Some(v.clone().to_str()?.as_bytes().to_vec()),
+                    Some(v) => Some(
+                        generators::request_force(&co, v.clone())
+                            .await
+                            .to_str()?
+                            .as_bytes()
+                            .to_vec(),
+                    ),
                     None => None,
                 };
                 let recursive = match attrs.select("recursive") {
-                    Some(v) => v.clone().as_bool()?,
+                    Some(v) => generators::request_force(&co, v.clone()).await.as_bool()?,
                     None => true,
                 };
                 let expected_hash = match attrs.select("sha256") {
                     Some(v) => Some(HashDigest {
                         algo: HashAlgo::Sha256 as i32,
                         format: Some(hash_digest::Format::Encoded(
-                            v.clone().to_str()?.to_str()?.to_string(),
+                            generators::request_force(&co, v.clone())
+                                .await
+                                .to_str()?
+                                .to_str()?
+                                .to_string(),
                         )),
                     }),
                     None => None,
@@ -292,26 +302,26 @@ pub fn quenix_builtins(backend: GrpcGlueBackend) -> Vec<(&'static str, Value)> {
     // --- Fetcher builtins (all routed through EvalBridge.FetchSource) ---
     {
         let b = Rc::clone(&backend);
-        out.push(make_builtin("fetchurl", 1, move |_co, mut args| {
+        out.push(make_builtin("fetchurl", 1, move |co, mut args| {
             let b = Rc::clone(&b);
             async move {
                 let arg = args.pop().unwrap();
                 let (url, name, expected_hash) = match arg {
                     Value::String(s) => (s.to_str()?.to_string(), None, None),
                     Value::Attrs(attrs) => {
-                        let url = attrs
-                            .select_required("url")?
-                            .clone()
+                        let url = generators::request_force(&co, attrs.select_required("url")?.clone())
+                            .await
                             .to_str()?
                             .to_str()?
                             .to_string();
-                        let name = opt_string_attr_opt(&attrs, "name")?;
-                        let expected_hash = opt_string_attr_opt(&attrs, "sha256")?.map(|h| {
-                            HashDigest {
-                                algo: HashAlgo::Sha256 as i32,
-                                format: Some(hash_digest::Format::Encoded(h)),
-                            }
-                        });
+                        let name = opt_string_attr_opt(&co, &attrs, "name").await?;
+                        let expected_hash =
+                            opt_string_attr_opt(&co, &attrs, "sha256").await?.map(|h| {
+                                HashDigest {
+                                    algo: HashAlgo::Sha256 as i32,
+                                    format: Some(hash_digest::Format::Encoded(h)),
+                                }
+                            });
                         (url, name, expected_hash)
                     }
                     other => {
@@ -333,24 +343,24 @@ pub fn quenix_builtins(backend: GrpcGlueBackend) -> Vec<(&'static str, Value)> {
 
     {
         let b = Rc::clone(&backend);
-        out.push(make_builtin("fetchTarball", 1, move |_co, mut args| {
+        out.push(make_builtin("fetchTarball", 1, move |co, mut args| {
             let b = Rc::clone(&b);
             async move {
                 let arg = args.pop().unwrap();
                 let (url, name, expected_nar_hash) = match arg {
                     Value::String(s) => (s.to_str()?.to_string(), None, None),
                     Value::Attrs(attrs) => {
-                        let url = attrs
-                            .select_required("url")?
-                            .clone()
+                        let url = generators::request_force(&co, attrs.select_required("url")?.clone())
+                            .await
                             .to_str()?
                             .to_str()?
                             .to_string();
-                        let name = opt_string_attr_opt(&attrs, "name")?;
-                        let expected = opt_string_attr_opt(&attrs, "sha256")?.map(|h| HashDigest {
-                            algo: HashAlgo::Sha256 as i32,
-                            format: Some(hash_digest::Format::Encoded(h)),
-                        });
+                        let name = opt_string_attr_opt(&co, &attrs, "name").await?;
+                        let expected =
+                            opt_string_attr_opt(&co, &attrs, "sha256").await?.map(|h| HashDigest {
+                                algo: HashAlgo::Sha256 as i32,
+                                format: Some(hash_digest::Format::Encoded(h)),
+                            });
                         (url, name, expected)
                     }
                     other => {
@@ -379,7 +389,7 @@ pub fn quenix_builtins(backend: GrpcGlueBackend) -> Vec<(&'static str, Value)> {
 
     {
         let b = Rc::clone(&backend);
-        out.push(make_builtin("fetchGit", 1, move |_co, mut args| {
+        out.push(make_builtin("fetchGit", 1, move |co, mut args| {
             let b = Rc::clone(&b);
             async move {
                 let arg = args.pop().unwrap();
@@ -396,22 +406,28 @@ pub fn quenix_builtins(backend: GrpcGlueBackend) -> Vec<(&'static str, Value)> {
                             None,
                         ),
                         Value::Attrs(attrs) => {
-                            let url = attrs
-                                .select_required("url")?
-                                .clone()
-                                .to_str()?
-                                .to_str()?
-                                .to_string();
-                            let name = opt_string_attr_opt(&attrs, "name")?;
-                            let rev = opt_string_attr_opt(&attrs, "rev")?.unwrap_or_default();
-                            let r#ref = opt_string_attr_opt(&attrs, "ref")?.unwrap_or_default();
-                            let submodules = opt_bool_attr(&attrs, "submodules")?;
-                            let all_refs = opt_bool_attr(&attrs, "allRefs")?;
-                            let shallow = opt_bool_attr(&attrs, "shallow")?;
+                            let url =
+                                generators::request_force(&co, attrs.select_required("url")?.clone())
+                                    .await
+                                    .to_str()?
+                                    .to_str()?
+                                    .to_string();
+                            let name = opt_string_attr_opt(&co, &attrs, "name").await?;
+                            let rev = opt_string_attr_opt(&co, &attrs, "rev")
+                                .await?
+                                .unwrap_or_default();
+                            let r#ref = opt_string_attr_opt(&co, &attrs, "ref")
+                                .await?
+                                .unwrap_or_default();
+                            let submodules = opt_bool_attr(&co, &attrs, "submodules").await?;
+                            let all_refs = opt_bool_attr(&co, &attrs, "allRefs").await?;
+                            let shallow = opt_bool_attr(&co, &attrs, "shallow").await?;
                             let expected_nar_hash =
-                                opt_string_attr_opt(&attrs, "narHash")?.map(|h| HashDigest {
-                                    algo: HashAlgo::Sha256 as i32,
-                                    format: Some(hash_digest::Format::Encoded(h)),
+                                opt_string_attr_opt(&co, &attrs, "narHash").await?.map(|h| {
+                                    HashDigest {
+                                        algo: HashAlgo::Sha256 as i32,
+                                        format: Some(hash_digest::Format::Encoded(h)),
+                                    }
                                 });
                             (
                                 url,
@@ -668,28 +684,25 @@ pub fn quenix_builtins(backend: GrpcGlueBackend) -> Vec<(&'static str, Value)> {
                     }
                 }
 
-                // Fixed-output derivation fields.
-                let opt_str_field = |key: &str| -> Result<Option<String>, ErrorKind> {
-                    match input.select(key) {
-                        Some(v) => {
-                            let s = v.clone().to_str()?;
-                            let s = s.to_str()?;
-                            Ok((!s.is_empty()).then(|| s.to_string()))
-                        }
-                        None => Ok(None),
-                    }
-                };
-                if let Some(hash_str) = opt_str_field("outputHash")? {
+                // Fixed-output derivation fields. Force values because `input` still holds
+                // the original unforced thunks from the Nix attrset.
+                if let Some(hash_str) =
+                    opt_string_attr_opt(&co, &input, "outputHash").await?.filter(|s| !s.is_empty())
+                {
                     if !drv.outputs.is_single() && !drv.outputs.contains(&OutputName::out()) {
                         return Err(ErrorKind::Abort(
                             "fixed-output derivation must have a single 'out' output".to_string(),
                         ));
                     }
-                    let mode = opt_str_field("outputHashMode")?
+                    let mode = opt_string_attr_opt(&co, &input, "outputHashMode")
+                        .await?
+                        .filter(|s| !s.is_empty())
                         .map(|s| s.parse().map_err(|err| ErrorKind::SnixError(std::sync::Arc::new(err))))
                         .transpose()?
                         .unwrap_or_default();
-                    let want_algo: Option<NixHashAlgo> = opt_str_field("outputHashAlgo")?
+                    let want_algo: Option<NixHashAlgo> = opt_string_attr_opt(&co, &input, "outputHashAlgo")
+                        .await?
+                        .filter(|s| !s.is_empty())
                         .map(|s| s.parse().map_err(|err| ErrorKind::SnixError(std::sync::Arc::new(err))))
                         .transpose()?;
                     let hash = NixHash::from_str(&hash_str, want_algo)
@@ -845,7 +858,17 @@ where
     let f = Rc::new(f);
     let b = Builtin::new(name, None, arity, move |args| {
         let f = Rc::clone(&f);
-        Gen::new(move |co| generators::pin_generator(f(co, args)))
+        Gen::new(move |co| {
+            generators::pin_generator(async move {
+                // Match `#[builtin]` macro semantics: force all arguments before invoking,
+                // since `Builtin::call` passes raw (possibly suspended) thunks.
+                let mut forced = Vec::with_capacity(args.len());
+                for arg in args {
+                    forced.push(generators::request_force(&co, arg).await);
+                }
+                f(co, forced).await
+            })
+        })
     });
     (name, Value::Builtin(b))
 }
@@ -919,16 +942,26 @@ fn output_path_string(drv_path: &str, out_name: &str, out_path: String) -> Value
     Value::String(NixString::new_context_from(ctx, out_path))
 }
 
-fn opt_string_attr_opt(attrs: &NixAttrs, key: &str) -> Result<Option<String>, ErrorKind> {
+async fn opt_string_attr_opt(
+    co: &GenCo,
+    attrs: &NixAttrs,
+    key: &str,
+) -> Result<Option<String>, ErrorKind> {
     match attrs.select(key) {
-        Some(v) => Ok(Some(v.clone().to_str()?.to_str()?.to_string())),
+        Some(v) => {
+            let forced = generators::request_force(co, v.clone()).await;
+            if matches!(forced, Value::Null) {
+                return Ok(None);
+            }
+            Ok(Some(forced.to_str()?.to_str()?.to_string()))
+        }
         None => Ok(None),
     }
 }
 
-fn opt_bool_attr(attrs: &NixAttrs, key: &str) -> Result<bool, ErrorKind> {
+async fn opt_bool_attr(co: &GenCo, attrs: &NixAttrs, key: &str) -> Result<bool, ErrorKind> {
     match attrs.select(key) {
-        Some(v) => v.clone().as_bool(),
+        Some(v) => generators::request_force(co, v.clone()).await.as_bool(),
         None => Ok(false),
     }
 }

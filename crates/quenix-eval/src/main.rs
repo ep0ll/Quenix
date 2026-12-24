@@ -130,7 +130,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let errors: Vec<String> = eval_result
             .errors
             .iter()
-            .map(|e| e.to_string())
+            .map(|e| e.fancy_format_str())
             .collect();
         let value = eval_result.value.map(|v| v.to_string());
         (value, errors, warnings)
