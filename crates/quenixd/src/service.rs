@@ -137,12 +137,16 @@ impl QuenixService {
             .get(session_id)
             .ok_or_else(|| Status::invalid_argument(format!("unknown session_id: {session_id}")))?;
         let s = session.read();
-        let path = PathBuf::from(std::ffi::OsStr::from_bytes(raw_path));
+        let mut path = PathBuf::from(std::ffi::OsStr::from_bytes(raw_path));
         check_allowed_roots(&path, &s.allowed_roots, &s.store_dir)?;
         let path_str = path.to_string_lossy().to_string();
-        if let PolicyDecision::Deny { reason } = evaluate_policy(&s.source_policies, kind, &path_str)
-        {
-            return Err(Status::permission_denied(reason));
+        match evaluate_policy(&s.source_policies, kind, &path_str) {
+            PolicyDecision::Allow => {}
+            PolicyDecision::Deny { reason } => return Err(Status::permission_denied(reason)),
+            PolicyDecision::Convert { new_identifier } => {
+                path = PathBuf::from(new_identifier);
+                check_allowed_roots(&path, &s.allowed_roots, &s.store_dir)?;
+            }
         }
         Ok((path, s.store_dir.clone()))
     }
@@ -542,13 +546,14 @@ impl EvalBridge for QuenixService {
             None => return Err(Status::invalid_argument("missing fetch source")),
         };
 
-        let store_dir = {
+        let (store_dir, url, converted, hashed_mirrors) = {
             let s = session.read();
-            if let PolicyDecision::Deny { reason } = evaluate_policy(&s.source_policies, kind, &url)
-            {
-                return Err(Status::permission_denied(reason));
-            }
-            s.store_dir.clone()
+            let (final_url, converted) = match evaluate_policy(&s.source_policies, kind, &url) {
+                PolicyDecision::Allow => (url, false),
+                PolicyDecision::Deny { reason } => return Err(Status::permission_denied(reason)),
+                PolicyDecision::Convert { new_identifier } => (new_identifier, true),
+            };
+            (s.store_dir.clone(), final_url, converted, s.hashed_mirrors.clone())
         };
 
         let name = if r.name.is_empty() {
@@ -567,10 +572,18 @@ impl EvalBridge for QuenixService {
                 .insert(store_path.clone(), redact_url(&url));
         }
 
+        let mut metadata = HashMap::new();
+        if converted {
+            metadata.insert("policy_converted".to_string(), "true".to_string());
+        }
+        if !hashed_mirrors.is_empty() {
+            metadata.insert("hashed_mirrors".to_string(), hashed_mirrors.join(","));
+        }
+
         Ok(Response::new(FetchSourceResponse {
             store_path,
             deferred: r.allow_lazy,
-            metadata: HashMap::new(),
+            metadata,
         }))
     }
 
