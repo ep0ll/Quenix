@@ -25,6 +25,8 @@ snix-store.workspace = true
 snix-build.workspace = true
 snix-build-glue.workspace = true
 regex.workspace = true
+serde = { version = "1.0", features = ["derive"] }
+serde_json.workspace = true
 sha1.workspace = true
 sha2.workspace = true
 tokio.workspace = true

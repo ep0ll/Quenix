@@ -93,17 +93,6 @@ unsafe extern "C" {
     fn sandbox_free_error(errorbuf: *mut std::ffi::c_char);
 }
 
-#[cfg(target_os = "linux")]
-unsafe extern "C" {
-    fn prctl(
-        option: std::ffi::c_int,
-        arg2: std::ffi::c_ulong,
-        arg3: std::ffi::c_ulong,
-        arg4: std::ffi::c_ulong,
-        arg5: std::ffi::c_ulong,
-    ) -> std::ffi::c_int;
-}
-
 /// Apply OS-level confinement before entering the Nix VM.
 ///
 /// Fails explicitly rather than reporting a false positive when confinement
@@ -142,18 +131,45 @@ pub fn enforce_sandbox(strict: bool, daemon_addr: &str) -> Result<(), String> {
 
     #[cfg(target_os = "linux")]
     {
-        const PR_SET_NO_NEW_PRIVS: std::ffi::c_int = 38;
-        let rc = unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
-        if rc != 0 {
-            return Err(format!(
-                "failed to set PR_SET_NO_NEW_PRIVS (rc={rc}): {}",
-                std::io::Error::last_os_error()
-            ));
+        use landlock::{
+            ABI, Access, AccessFs, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr,
+            RulesetStatus,
+        };
+
+        let abi = ABI::V5;
+        let mut ruleset = Ruleset::default()
+            .handle_access(AccessFs::from_all(abi))
+            .map_err(|e| format!("landlock handle_access failed: {e}"))?
+            .create()
+            .map_err(|e| format!("landlock ruleset create failed: {e}"))?;
+
+        // Permit connecting to the daemon Unix socket when applicable.
+        let unix_sock = daemon_addr
+            .strip_prefix("unix://")
+            .or_else(|| daemon_addr.starts_with('/').then_some(daemon_addr));
+        if let Some(sock) = unix_sock {
+            if let Ok(fd) = PathFd::new(sock) {
+                ruleset = ruleset
+                    .add_rule(PathBeneath::new(fd, AccessFs::ReadFile | AccessFs::WriteFile))
+                    .map_err(|e| format!("landlock socket rule failed: {e}"))?;
+            }
         }
-        Err(
-            "Linux PR_SET_NO_NEW_PRIVS applied, but Landlock/seccomp-bpf filesystem confinement is not yet wired; refusing to claim --strict-sandbox is fully active"
-                .to_string(),
-        )
+
+        let status = ruleset
+            .restrict_self()
+            .map_err(|e| format!("landlock restrict_self failed: {e}"))?;
+        if status.ruleset == RulesetStatus::NotEnforced {
+            return Err(
+                "kernel refused to enforce Landlock ruleset (RulesetStatus::NotEnforced)"
+                    .to_string(),
+            );
+        }
+        tracing::info!(
+            daemon_addr = %daemon_addr,
+            status = ?status.ruleset,
+            "Linux Landlock sandbox applied"
+        );
+        Ok(())
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]

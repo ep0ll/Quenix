@@ -145,11 +145,11 @@ impl QuenixService {
             },
             ApiCap {
                 id: caps::CONTROL_SESSION_TUNNEL.to_string(),
-                enabled: false,
+                enabled: true,
                 deprecated: false,
-                disabled_reason: "unimplemented".to_string(),
-                disabled_reason_msg: "multiplexed session tunnel planned for phase 4".to_string(),
-                disabled_alternative: "pass --allowed-root on daemon host".to_string(),
+                disabled_reason: String::new(),
+                disabled_reason_msg: String::new(),
+                disabled_alternative: String::new(),
             },
         ]
     }
@@ -2371,12 +2371,143 @@ impl Control for QuenixService {
 
     async fn session(
         &self,
-        _req: Request<Streaming<BytesMessage>>,
+        req: Request<Streaming<BytesMessage>>,
     ) -> Result<Response<Self::SessionStream>, Status> {
-        Err(Status::unimplemented(
-            "control.session_tunnel is planned for phase 4",
-        ))
+        let mut in_stream = req.into_inner();
+        let svc = self.clone();
+        let (tx, rx) = mpsc::channel(32);
+
+        tokio::spawn(async move {
+            let mut active_session_id: Option<String> = None;
+
+            let send_frame = |tx: &mpsc::Sender<Result<BytesMessage, Status>>,
+                              frame: &SessionFrame| {
+                let bytes = serde_json::to_vec(frame).map(Bytes::from);
+                let tx = tx.clone();
+                async move {
+                    match bytes {
+                        Ok(data) => tx.send(Ok(BytesMessage { data })).await.is_ok(),
+                        Err(e) => {
+                            let _ = tx
+                                .send(Err(Status::internal(format!(
+                                    "session frame serialize failed: {e}"
+                                ))))
+                                .await;
+                            false
+                        }
+                    }
+                }
+            };
+
+            while let Some(msg_res) = in_stream.next().await {
+                let msg = match msg_res {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let _ = tx.send(Err(e)).await;
+                        break;
+                    }
+                };
+
+                let frame: SessionFrame = match serde_json::from_slice(&msg.data) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let _ = tx
+                            .send(Err(Status::invalid_argument(format!(
+                                "invalid session tunnel frame JSON: {e}"
+                            ))))
+                            .await;
+                        break;
+                    }
+                };
+
+                match frame {
+                    SessionFrame::Hello { session_id } => {
+                        if svc.sessions.get(&session_id).is_none() {
+                            if !send_frame(
+                                &tx,
+                                &SessionFrame::Ack {
+                                    ok: false,
+                                    message: format!("unknown session_id: {session_id}"),
+                                },
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        active_session_id = Some(session_id.clone());
+                        if !send_frame(
+                            &tx,
+                            &SessionFrame::Ack {
+                                ok: true,
+                                message: format!("session bound: {session_id}"),
+                            },
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    SessionFrame::Ping { seq } => {
+                        if !send_frame(&tx, &SessionFrame::Pong { seq }).await {
+                            break;
+                        }
+                    }
+                    SessionFrame::RegisterRoot { store_path } => {
+                        if active_session_id.is_none() {
+                            if !send_frame(
+                                &tx,
+                                &SessionFrame::Ack {
+                                    ok: false,
+                                    message: "send Hello before RegisterRoot".to_string(),
+                                },
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        svc.sessions.add_temp_root(store_path.clone());
+                        if !send_frame(
+                            &tx,
+                            &SessionFrame::Ack {
+                                ok: true,
+                                message: format!("registered temp root: {store_path}"),
+                            },
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    SessionFrame::Close { reason } => {
+                        tracing::debug!(
+                            session_id = ?active_session_id,
+                            reason = %reason,
+                            "control session tunnel closed by client"
+                        );
+                        break;
+                    }
+                    SessionFrame::Pong { .. } | SessionFrame::Ack { .. } => {}
+                }
+            }
+        });
+
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum SessionFrame {
+    Hello { session_id: String },
+    Ping { seq: u64 },
+    Pong { seq: u64 },
+    RegisterRoot { store_path: String },
+    Ack { ok: bool, message: String },
+    Close { reason: String },
 }
 
 fn path_info_to_valid_proto(info: PathInfo) -> ValidPathInfo {
