@@ -1,0 +1,12 @@
+[Unit]
+Description=Quenix privileged gRPC daemon (EvalBridge & Control)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/quenixd --listen-unix /tmp/quenixd.sock
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
