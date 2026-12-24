@@ -3082,11 +3082,13 @@ name = "quenix-eval"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "hyper-util",
  "landlock",
  "quenix-eval-client",
  "quenix-proto",
  "tokio",
  "tonic",
+ "tower 0.4.13",
  "tracing",
  "tracing-subscriber",
 ]

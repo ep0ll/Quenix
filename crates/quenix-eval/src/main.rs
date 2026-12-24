@@ -4,14 +4,41 @@ use std::io::Read;
 use std::path::PathBuf;
 
 use clap::Parser;
+use hyper_util::rt::TokioIo;
 use quenix_eval_client::{EvalIO, GrpcEvalIO, SessionContext, evaluate_nix};
 use quenix_proto::eval::v1::eval_bridge_client::EvalBridgeClient;
 use quenix_proto::eval::v1::{CloseSessionRequest, CreateSessionRequest, PingRequest};
+use tokio::net::UnixStream;
+use tonic::transport::{Channel, Endpoint, Uri};
+use tower::service_fn;
+
+async fn connect_daemon(addr: &str) -> Result<Channel, Box<dyn std::error::Error>> {
+    let unix_path = addr
+        .strip_prefix("unix://")
+        .or_else(|| addr.starts_with('/').then_some(addr));
+    if let Some(sock_path) = unix_path {
+        let sock = PathBuf::from(sock_path);
+        let dummy_uri = Uri::builder()
+            .scheme("http")
+            .authority("localhost")
+            .path_and_query("/")
+            .build()?;
+        let channel = Endpoint::from(dummy_uri)
+            .connect_with_connector(service_fn(move |_: Uri| {
+                let path = sock.clone();
+                async move { Ok::<_, std::io::Error>(TokioIo::new(UnixStream::connect(path).await?)) }
+            }))
+            .await?;
+        Ok(channel)
+    } else {
+        Ok(Endpoint::from_shared(addr.to_string())?.connect().await?)
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "quenix-eval", about = "Sandboxed Nix expression evaluator over gRPC")]
 struct Cli {
-    /// gRPC endpoint of `quenixd` (e.g. via QUENIX_DAEMON_ADDR).
+    /// gRPC endpoint of `quenixd` (`http://...`, `unix:///path.sock`, or `/path.sock`).
     #[arg(long, env = "QUENIX_DAEMON_ADDR")]
     daemon_addr: String,
 
@@ -45,7 +72,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     sandbox::enforce_sandbox(cli.strict_sandbox, &cli.daemon_addr)?;
 
-    let mut client = EvalBridgeClient::connect(cli.daemon_addr.clone()).await?;
+    let channel = connect_daemon(&cli.daemon_addr).await?;
+    let mut client = EvalBridgeClient::new(channel);
 
     // Negotiate server capabilities upfront via Ping.
     let pong = client.ping(PingRequest {}).await?.into_inner();
