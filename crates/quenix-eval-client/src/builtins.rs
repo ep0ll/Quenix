@@ -334,6 +334,243 @@ pub fn quenix_builtins(backend: GrpcGlueBackend) -> Vec<(&'static str, Value)> {
         Ok(Value::attrs(attrs))
     }));
 
+    // `builtins.flakeRefToString`: inverse of `parseFlakeRef`.
+    out.push(make_builtin("flakeRefToString", 1, |co, mut args| async move {
+        let attrs = args.pop().unwrap().to_attrs()?;
+        let ref_type = opt_string_attr_opt(&co, &attrs, "type")
+            .await?
+            .ok_or_else(|| ErrorKind::AttributeNotFound {
+                name: "type".to_string(),
+            })?;
+        let out_str = match ref_type.as_str() {
+            "github" | "gitlab" | "sourcehut" => {
+                let owner = opt_string_attr_opt(&co, &attrs, "owner")
+                    .await?
+                    .unwrap_or_default();
+                let repo = opt_string_attr_opt(&co, &attrs, "repo")
+                    .await?
+                    .unwrap_or_default();
+                let r = opt_string_attr_opt(&co, &attrs, "ref")
+                    .await?
+                    .or(opt_string_attr_opt(&co, &attrs, "rev").await?);
+                match r {
+                    Some(r) if !r.is_empty() => format!("{ref_type}:{owner}/{repo}/{r}"),
+                    _ => format!("{ref_type}:{owner}/{repo}"),
+                }
+            }
+            "path" => {
+                let p = opt_string_attr_opt(&co, &attrs, "path")
+                    .await?
+                    .unwrap_or_default();
+                format!("path:{p}")
+            }
+            "indirect" => opt_string_attr_opt(&co, &attrs, "id")
+                .await?
+                .unwrap_or_default(),
+            _ => match opt_string_attr_opt(&co, &attrs, "url").await? {
+                Some(u) => u,
+                None => format!("{ref_type}:"),
+            },
+        };
+        Ok(Value::from(out_str))
+    }));
+
+    // `builtins.convertHash`: converts hashes between base16, nix32/base32, base64, and sri.
+    out.push(make_builtin("convertHash", 1, |co, mut args| async move {
+        let attrs = args.pop().unwrap().to_attrs()?;
+        let hash_str = generators::request_force(&co, attrs.select_required("hash")?.clone())
+            .await
+            .to_str()?
+            .to_str()?
+            .to_string();
+        let want_algo: Option<NixHashAlgo> = opt_string_attr_opt(&co, &attrs, "hashAlgo")
+            .await?
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse().map_err(|err| ErrorKind::SnixError(std::sync::Arc::new(err))))
+            .transpose()?;
+        let to_fmt = generators::request_force(&co, attrs.select_required("toHashFormat")?.clone())
+            .await
+            .to_str()?
+            .to_str()?
+            .to_string();
+
+        let hash = NixHash::from_str(&hash_str, want_algo)
+            .map_err(|err| ErrorKind::SnixError(std::sync::Arc::new(err)))?;
+        let rendered = match to_fmt.as_str() {
+            "base16" => HEXLOWER.encode(hash.digest_as_bytes()),
+            "nix32" | "base32" => nix_compat::nixbase32::encode(hash.digest_as_bytes()),
+            "base64" => data_encoding::BASE64.encode(hash.digest_as_bytes()),
+            "sri" => hash.to_sri_string(),
+            other => {
+                return Err(ErrorKind::Abort(format!(
+                    "unsupported toHashFormat '{other}' in builtins.convertHash"
+                )));
+            }
+        };
+        Ok(Value::from(rendered))
+    }));
+
+    // `builtins.addDrvOutputDependencies`: rewrites single-output derivation context
+    // entries into `Derivation` (all-outputs) context entries.
+    out.push(make_builtin(
+        "addDrvOutputDependencies",
+        1,
+        |_co, mut args| async move {
+            let mut s = args.pop().unwrap().to_contextful_str()?;
+            if let Some(ctx) = s.take_context() {
+                let mut new_ctx = NixContext::new();
+                new_ctx.extend(ctx.into_iter().map(|elem| match elem {
+                    NixContextElement::Single { derivation, .. } => {
+                        NixContextElement::Derivation(derivation.to_string())
+                    }
+                    other => other.clone(),
+                }));
+                Ok(Value::String(NixString::new_context_from(new_ctx, s)))
+            } else {
+                Ok(Value::String(s))
+            }
+        },
+    ));
+
+    // `builtins.fetchTree`: unified fetcher dispatching to quenixd FetchSource / ImportPath.
+    {
+        let b = Rc::clone(&backend);
+        out.push(make_builtin("fetchTree", 1, move |co, mut args| {
+            let b = Rc::clone(&b);
+            async move {
+                let arg = args.pop().unwrap();
+                let attrs = match arg {
+                    Value::String(s) => parse_flake_ref_pure(s.to_str()?)?,
+                    Value::Attrs(a) => a,
+                    other => {
+                        return Err(ErrorKind::TypeError {
+                            expected: "string or set",
+                            actual: other.type_of(),
+                        });
+                    }
+                };
+                let tree_type = opt_string_attr_opt(&co, &attrs, "type")
+                    .await?
+                    .unwrap_or_else(|| "tarball".to_string());
+                let name = opt_string_attr_opt(&co, &attrs, "name").await?;
+                let expected_nar_hash =
+                    opt_string_attr_opt(&co, &attrs, "narHash").await?.map(|h| HashDigest {
+                        algo: HashAlgo::Sha256 as i32,
+                        format: Some(hash_digest::Format::Encoded(h)),
+                    });
+
+                match tree_type.as_str() {
+                    "path" => {
+                        let raw_path = opt_string_attr_opt(&co, &attrs, "path")
+                            .await?
+                            .ok_or_else(|| ErrorKind::AttributeNotFound {
+                                name: "path".to_string(),
+                            })?;
+                        let p = PathBuf::from(raw_path);
+                        let info = b
+                            .import_path(&p, name.as_deref().map(str::as_bytes), true, expected_nar_hash)
+                            .map_err(|e| io_err_at(p, e))?;
+                        Ok(Value::attrs(NixAttrs::from_iter([
+                            (NixString::from("outPath"), store_path_string(info.store_path)),
+                            (NixString::from("narHash"), Value::from(format!("sha256-{}", data_encoding::BASE64.encode(&info.nar_sha256)))),
+                        ])))
+                    }
+                    "git" => {
+                        let url = opt_string_attr_opt(&co, &attrs, "url")
+                            .await?
+                            .ok_or_else(|| ErrorKind::AttributeNotFound {
+                                name: "url".to_string(),
+                            })?;
+                        let rev = opt_string_attr_opt(&co, &attrs, "rev").await?.unwrap_or_default();
+                        let r#ref = opt_string_attr_opt(&co, &attrs, "ref").await?.unwrap_or_default();
+                        let submodules = opt_bool_attr(&co, &attrs, "submodules").await?;
+                        let all_refs = opt_bool_attr(&co, &attrs, "allRefs").await?;
+                        let shallow = opt_bool_attr(&co, &attrs, "shallow").await?;
+                        let allow_lazy = expected_nar_hash.is_some();
+                        let resp = b
+                            .fetch_source(
+                                name,
+                                allow_lazy,
+                                FetchSpec::Git {
+                                    url,
+                                    rev,
+                                    r#ref,
+                                    submodules,
+                                    all_refs,
+                                    shallow,
+                                    expected_nar_hash,
+                                },
+                            )
+                            .map_err(io_err)?;
+                        let mut out_attrs: Vec<(NixString, Value)> = vec![(
+                            NixString::from("outPath"),
+                            store_path_string(resp.store_path),
+                        )];
+                        for (k, v) in resp.metadata {
+                            out_attrs.push((NixString::from(k), Value::from(v)));
+                        }
+                        Ok(Value::attrs(NixAttrs::from_iter(out_attrs)))
+                    }
+                    "hg" => {
+                        let url = opt_string_attr_opt(&co, &attrs, "url")
+                            .await?
+                            .ok_or_else(|| ErrorKind::AttributeNotFound {
+                                name: "url".to_string(),
+                            })?;
+                        let rev = opt_string_attr_opt(&co, &attrs, "rev").await?.unwrap_or_default();
+                        let allow_lazy = expected_nar_hash.is_some();
+                        let resp = b
+                            .fetch_source(
+                                name,
+                                allow_lazy,
+                                FetchSpec::Mercurial {
+                                    url,
+                                    rev,
+                                    expected_nar_hash,
+                                },
+                            )
+                            .map_err(io_err)?;
+                        let mut out_attrs: Vec<(NixString, Value)> = vec![(
+                            NixString::from("outPath"),
+                            store_path_string(resp.store_path),
+                        )];
+                        for (k, v) in resp.metadata {
+                            out_attrs.push((NixString::from(k), Value::from(v)));
+                        }
+                        Ok(Value::attrs(NixAttrs::from_iter(out_attrs)))
+                    }
+                    "tarball" | "file" => {
+                        let url = opt_string_attr_opt(&co, &attrs, "url")
+                            .await?
+                            .ok_or_else(|| ErrorKind::AttributeNotFound {
+                                name: "url".to_string(),
+                            })?;
+                        let allow_lazy = expected_nar_hash.is_some();
+                        let spec = if tree_type == "file" {
+                            FetchSpec::Url {
+                                url,
+                                expected_hash: expected_nar_hash,
+                            }
+                        } else {
+                            FetchSpec::Tarball {
+                                url,
+                                expected_nar_hash,
+                            }
+                        };
+                        let resp = b.fetch_source(name, allow_lazy, spec).map_err(io_err)?;
+                        Ok(Value::attrs(NixAttrs::from_iter([(
+                            NixString::from("outPath"),
+                            store_path_string(resp.store_path),
+                        )])))
+                    }
+                    other => Err(ErrorKind::Abort(format!(
+                        "builtins.fetchTree type '{other}' is not supported yet"
+                    ))),
+                }
+            }
+        }));
+    }
+
     // --- Store & ingestion builtins ---
     {
         let b = Rc::clone(&backend);
