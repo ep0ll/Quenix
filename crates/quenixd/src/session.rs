@@ -1,11 +1,12 @@
 //! Per-session state owned exclusively by `quenixd` (`KnownPaths`, policies, roots).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use nix_compat::nixhash::Sha256 as NixSha256;
 use parking_lot::RwLock;
 use quenix_proto::common::v1::SourcePolicy;
 use quenix_proto::eval::v1::CreateSessionRequest;
@@ -23,14 +24,20 @@ pub struct EvalSession {
     pub source_policies: Vec<SourcePolicy>,
     /// Registered derivations (`drv_path` -> raw ATerm/JSON bytes).
     pub known_derivations: HashMap<String, Bytes>,
-    /// Registered lazy fetches (`store_path` -> source URL).
+    /// Hash Derivation Modulo cache (`drv_path` -> HDM SHA-256).
+    pub known_hdm: HashMap<String, NixSha256>,
+    /// Registered lazy fetches (`store_path` -> redacted source URL).
     pub known_fetches: HashMap<String, String>,
+    /// In-memory store file contents written via `WriteTextToStore` (for `toFile` -> `readFile`).
+    pub store_files: HashMap<String, Bytes>,
 }
 
-/// Thread-safe registry of active [`EvalSession`]s.
+/// Thread-safe registry of active [`EvalSession`]s and daemon-level GC roots.
 #[derive(Debug, Default, Clone)]
 pub struct SessionManager {
     sessions: Arc<RwLock<HashMap<String, Arc<RwLock<EvalSession>>>>>,
+    temp_roots: Arc<RwLock<HashSet<String>>>,
+    indirect_roots: Arc<RwLock<HashMap<String, PathBuf>>>,
 }
 
 impl SessionManager {
@@ -75,7 +82,9 @@ impl SessionManager {
             hashed_mirrors: req.hashed_mirrors,
             source_policies: req.source_policies,
             known_derivations: HashMap::new(),
+            known_hdm: HashMap::new(),
             known_fetches: HashMap::new(),
+            store_files: HashMap::new(),
         }));
 
         self.sessions
@@ -90,5 +99,35 @@ impl SessionManager {
 
     pub fn close(&self, session_id: &str) -> bool {
         self.sessions.write().remove(session_id).is_some()
+    }
+
+    pub fn add_temp_root(&self, store_path: String) {
+        self.temp_roots.write().insert(store_path);
+    }
+
+    pub fn add_indirect_root(&self, store_path: String, link_path: PathBuf) {
+        self.indirect_roots.write().insert(store_path, link_path);
+    }
+
+    pub fn find_store_file(&self, path: &str) -> Option<Bytes> {
+        let sessions = self.sessions.read();
+        for s in sessions.values() {
+            if let Some(data) = s.read().store_files.get(path) {
+                return Some(data.clone());
+            }
+        }
+        None
+    }
+
+    pub fn tracked_store_bytes(&self) -> u64 {
+        let sessions = self.sessions.read();
+        sessions
+            .values()
+            .map(|s| s.read().store_files.values().map(|b| b.len() as u64).sum::<u64>())
+            .sum()
+    }
+
+    pub fn active_root_count(&self) -> usize {
+        self.temp_roots.read().len() + self.indirect_roots.read().len()
     }
 }

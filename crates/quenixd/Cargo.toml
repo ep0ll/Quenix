@@ -16,6 +16,7 @@ data-encoding.workspace = true
 futures.workspace = true
 md-5.workspace = true
 parking_lot.workspace = true
+prost.workspace = true
 prost-types.workspace = true
 quenix-proto = { path = "../quenix-proto" }
 nix-compat.workspace = true

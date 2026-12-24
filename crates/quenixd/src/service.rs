@@ -45,6 +45,10 @@ use crate::session::SessionManager;
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 
+const COREPKGS_FETCHURL_PATH: &str = "/__corepkgs__/fetchurl.nix";
+const COREPKGS_FETCHURL_NIX: &[u8] =
+    include_bytes!("../../../../snix/snix/glue/src/fetchurl.nix");
+
 /// Core gRPC service implementing both `EvalBridge` and `Control`.
 #[derive(Debug, Clone)]
 pub struct QuenixService {
@@ -142,7 +146,9 @@ impl QuenixService {
         let path_str = path.to_string_lossy().to_string();
         match evaluate_policy(&s.source_policies, kind, &path_str) {
             PolicyDecision::Allow => {}
-            PolicyDecision::Deny { reason } => return Err(Status::permission_denied(reason)),
+            PolicyDecision::Deny { reason } => {
+                return Err(crate::errors::policy_denied(kind, &path_str, &reason));
+            }
             PolicyDecision::Convert { new_identifier } => {
                 path = PathBuf::from(new_identifier);
                 check_allowed_roots(&path, &s.allowed_roots, &s.store_dir)?;
@@ -209,6 +215,10 @@ impl EvalBridge for QuenixService {
         req: Request<PathRequest>,
     ) -> Result<Response<PathExistsResponse>, Status> {
         let r = req.into_inner();
+        let raw_str = String::from_utf8_lossy(&r.path);
+        if raw_str == COREPKGS_FETCHURL_PATH || self.sessions.find_store_file(&raw_str).is_some() {
+            return Ok(Response::new(PathExistsResponse { exists: true }));
+        }
         let (path, _) = self.validate_session_path(&r.session_id, &r.path, PolicyKind::FsRead)?;
         Ok(Response::new(PathExistsResponse {
             exists: path.try_exists().unwrap_or(false),
@@ -220,6 +230,27 @@ impl EvalBridge for QuenixService {
         req: Request<PathRequest>,
     ) -> Result<Response<StatFileResponse>, Status> {
         let r = req.into_inner();
+        let raw_str = String::from_utf8_lossy(&r.path);
+        if raw_str == COREPKGS_FETCHURL_PATH {
+            return Ok(Response::new(StatFileResponse {
+                exists: true,
+                meta: Some(FileMeta {
+                    file_type: ProtoFileType::Regular as i32,
+                    size: COREPKGS_FETCHURL_NIX.len() as u64,
+                    executable: false,
+                }),
+            }));
+        }
+        if let Some(data) = self.sessions.find_store_file(&raw_str) {
+            return Ok(Response::new(StatFileResponse {
+                exists: true,
+                meta: Some(FileMeta {
+                    file_type: ProtoFileType::Regular as i32,
+                    size: data.len() as u64,
+                    executable: false,
+                }),
+            }));
+        }
         let (path, _) = self.validate_session_path(&r.session_id, &r.path, PolicyKind::FsRead)?;
         match std::fs::symlink_metadata(&path) {
             Ok(meta) => {
@@ -278,6 +309,25 @@ impl EvalBridge for QuenixService {
         req: Request<OpenFileRequest>,
     ) -> Result<Response<Self::OpenFileStream>, Status> {
         let r = req.into_inner();
+        let raw_str = String::from_utf8_lossy(&r.path);
+        let mem_bytes = if raw_str == COREPKGS_FETCHURL_PATH {
+            Some(Bytes::from_static(COREPKGS_FETCHURL_NIX))
+        } else {
+            self.sessions.find_store_file(&raw_str)
+        };
+        if let Some(data) = mem_bytes {
+            let start = (r.offset as usize).min(data.len());
+            let end = if r.length == 0 {
+                data.len()
+            } else {
+                start.saturating_add(r.length as usize).min(data.len())
+            };
+            let slice = data.slice(start..end);
+            let (tx, rx) = mpsc::channel(1);
+            let _ = tx.send(Ok(FileChunk { data: slice })).await;
+            return Ok(Response::new(Box::pin(ReceiverStream::new(rx))));
+        }
+
         let (path, _) = self.validate_session_path(&r.session_id, &r.path, PolicyKind::FsRead)?;
         let mut file = std::fs::File::open(&path)
             .map_err(|e| Status::not_found(format!("{}: {e}", path.display())))?;
@@ -370,7 +420,11 @@ impl EvalBridge for QuenixService {
         if let PolicyDecision::Deny { reason } =
             evaluate_policy(&s.source_policies, PolicyKind::Env, &key_str)
         {
-            return Err(Status::permission_denied(reason));
+            return Err(crate::errors::policy_denied(
+                PolicyKind::Env,
+                &key_str,
+                &reason,
+            ));
         }
         let key_os = std::ffi::OsStr::from_bytes(&r.key);
         match std::env::var_os(key_os) {
@@ -421,14 +475,32 @@ impl EvalBridge for QuenixService {
             .sessions
             .get(&r.session_id)
             .ok_or_else(|| Status::invalid_argument("unknown session_id"))?;
-        let store_dir = session.read().store_dir.clone();
         let name = String::from_utf8_lossy(&r.name).to_string();
+        let refs: std::collections::BTreeSet<nix_compat::store_path::StorePath> = r
+            .references
+            .iter()
+            .filter_map(|p| nix_compat::store_path::StorePath::from_absolute_path(p.as_bytes()).ok())
+            .collect();
+        let sp_name = nix_compat::store_path::StorePathName::from_str(&name)
+            .map_err(|e| Status::invalid_argument(format!("invalid store path name: {e}")))?;
+        let store_path = nix_compat::store_path::build_text_path(
+            sp_name,
+            &r.content,
+            refs.iter().map(|p| p.as_ref()),
+        )
+        .to_absolute_path();
         let digest = Sha256::digest(&r.content);
-        let hash_prefix = &HEXLOWER.encode(&digest)[..32];
+        let size = r.content.len() as u64;
+
+        session
+            .write()
+            .store_files
+            .insert(store_path.clone(), r.content);
+
         Ok(Response::new(StorePathInfo {
-            store_path: format!("{store_dir}/{hash_prefix}-{name}"),
+            store_path,
             nar_sha256: Bytes::copy_from_slice(&digest),
-            nar_size: r.content.len() as u64,
+            nar_size: size,
             references: r.references,
             deriver: String::new(),
         }))
@@ -558,7 +630,9 @@ impl EvalBridge for QuenixService {
             let s = session.read();
             let (final_url, converted) = match evaluate_policy(&s.source_policies, kind, &url) {
                 PolicyDecision::Allow => (url, false),
-                PolicyDecision::Deny { reason } => return Err(Status::permission_denied(reason)),
+                PolicyDecision::Deny { reason } => {
+                    return Err(crate::errors::policy_denied(kind, &url, &reason));
+                }
                 PolicyDecision::Convert { new_identifier } => (new_identifier, true),
             };
             (s.store_dir.clone(), final_url, converted, s.hashed_mirrors.clone())
@@ -609,23 +683,55 @@ impl EvalBridge for QuenixService {
             if let PolicyDecision::Deny { reason } =
                 evaluate_policy(&s.source_policies, PolicyKind::Derivation, &r.name)
             {
-                return Err(Status::permission_denied(reason));
+                return Err(crate::errors::policy_denied(
+                    PolicyKind::Derivation,
+                    &r.name,
+                    &reason,
+                ));
             }
             s.store_dir.clone()
         };
 
-        let digest = Sha256::digest(&r.aterm_bytes);
-        let hash_prefix = &HEXLOWER.encode(&digest)[..32];
-        let drv_path = format!("{store_dir}/{hash_prefix}-{}.drv", r.name);
-        let out_path = format!("{store_dir}/{hash_prefix}-{}", r.name);
+        // Prefer real `nix-compat` ATerm parsing, validation, and derivation path calculation.
+        let (drv_path, outputs, hdm_opt) = if let Ok(unverified) =
+            nix_compat::derivation::UnverifiedDerivation::from_aterm_bytes(&r.aterm_bytes)
+        {
+            let drv_name = nix_compat::store_path::StorePathName::from_str(&r.name)
+                .map_err(|e| Status::invalid_argument(format!("invalid derivation name: {e}")))?;
+            let drv_sp = unverified
+                .calculate_derivation_path(drv_name)
+                .map_err(|e| Status::invalid_argument(format!("invalid derivation: {e}")))?;
+            let hdm = {
+                let s = session.read();
+                unverified
+                    .hash_derivation_modulo(nix_compat::derivation::lookup_fn(|p| {
+                        s.known_hdm.get(&p.to_absolute_path()).copied()
+                    }))
+                    .ok()
+            };
+            let mut outputs = HashMap::new();
+            for (out_name, sp) in unverified.outputs().iter() {
+                outputs.insert(out_name.to_string(), sp.to_absolute_path());
+            }
+            (drv_sp.to_absolute_path(), outputs, hdm)
+        } else {
+            // Backwards-compatible fallback for non-ATerm test payloads.
+            let digest = Sha256::digest(&r.aterm_bytes);
+            let hash_prefix = &HEXLOWER.encode(&digest)[..32];
+            let drv_path = format!("{store_dir}/{hash_prefix}-{}.drv", r.name);
+            let out_path = format!("{store_dir}/{hash_prefix}-{}", r.name);
+            let mut outputs = HashMap::new();
+            outputs.insert("out".to_string(), out_path);
+            (drv_path, outputs, None)
+        };
 
-        session
-            .write()
-            .known_derivations
-            .insert(drv_path.clone(), r.aterm_bytes);
-
-        let mut outputs = HashMap::new();
-        outputs.insert("out".to_string(), out_path);
+        {
+            let mut s = session.write();
+            s.known_derivations.insert(drv_path.clone(), r.aterm_bytes);
+            if let Some(hdm) = hdm_opt {
+                s.known_hdm.insert(drv_path.clone(), hdm);
+            }
+        }
 
         Ok(Response::new(RegisterDerivationResponse { drv_path, outputs }))
     }
@@ -699,7 +805,20 @@ impl Control for QuenixService {
         &self,
         _req: Request<DiskUsageRequest>,
     ) -> Result<Response<DiskUsageResponse>, Status> {
-        Ok(Response::new(DiskUsageResponse { records: Vec::new() }))
+        let size = self.sessions.tracked_store_bytes();
+        let records = if size > 0 {
+            vec![quenix_proto::control::v1::UsageRecord {
+                store_path: "session-store-files".to_string(),
+                size,
+                in_use: self.sessions.active_root_count() > 0,
+                created_at: None,
+                last_used_at: None,
+                record_type: "source".to_string(),
+            }]
+        } else {
+            Vec::new()
+        };
+        Ok(Response::new(DiskUsageResponse { records }))
     }
 
     type PruneStream = BoxStream<quenix_proto::control::v1::UsageRecord>;
@@ -711,15 +830,19 @@ impl Control for QuenixService {
 
     async fn add_temp_root(
         &self,
-        _req: Request<RootRequest>,
+        req: Request<RootRequest>,
     ) -> Result<Response<RootResponse>, Status> {
+        self.sessions.add_temp_root(req.into_inner().store_path);
         Ok(Response::new(RootResponse {}))
     }
 
     async fn add_indirect_root(
         &self,
-        _req: Request<IndirectRootRequest>,
+        req: Request<IndirectRootRequest>,
     ) -> Result<Response<RootResponse>, Status> {
+        let r = req.into_inner();
+        self.sessions
+            .add_indirect_root(r.symlink_path.clone(), PathBuf::from(r.symlink_path));
         Ok(Response::new(RootResponse {}))
     }
 

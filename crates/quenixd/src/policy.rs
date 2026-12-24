@@ -135,8 +135,8 @@ pub fn check_allowed_roots(
     {
         return Ok(());
     }
-    Err(Status::permission_denied(format!(
-        "path {} is outside session allowed_roots",
-        path.display()
-    )))
+    Err(crate::errors::path_out_of_bounds(
+        path.as_os_str().to_string_lossy().as_bytes(),
+        format!("path {} is outside session allowed_roots", path.display()),
+    ))
 }

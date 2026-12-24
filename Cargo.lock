@@ -1300,6 +1300,7 @@ dependencies = [
  "md-5",
  "nix-compat",
  "parking_lot",
+ "prost",
  "prost-types",
  "quenix-proto",
  "regex",
