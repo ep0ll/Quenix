@@ -7,6 +7,8 @@
 //!   natively on the VM thread via `generators::request_call_with` + `request_force`.
 //! - Uses `NixContext::from(NixContextElement::...)` with exact output names.
 
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map};
 use std::ffi::OsStr;
 use std::io::Read;
 #[cfg(unix)]
@@ -14,11 +16,16 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use bstr::ByteSlice;
+use bstr::{BString, ByteSlice};
 use bytes::Bytes;
 use data_encoding::HEXLOWER;
 use genawaiter::rc::Gen;
 use md5::Md5;
+use nix_compat::derivation::{
+    DerivationBuilder, OutputHash, OutputName, OutputsBuilder, lookup_fn,
+};
+use nix_compat::nixhash::{HashAlgo as NixHashAlgo, NixHash, Sha256 as NixSha256};
+use nix_compat::store_path::{StorePath, StorePathName};
 use quenix_proto::common::v1::{HashAlgo, HashDigest, hash_digest};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
@@ -26,14 +33,21 @@ use snix_eval::builtins::coerce_value_to_path;
 use snix_eval::generators::{self, GenCo};
 use snix_eval::{
     Builtin, CoercionKind, ErrorKind, EvalIO, NixAttrs, NixContext, NixContextElement, NixString,
-    Value,
+    Value, WarningKind,
 };
 
 use crate::glue::{FetchSpec, FilteredIngestStep, GlueBackend, GrpcGlueBackend};
 
+#[derive(Default)]
+struct LocalDrvCache {
+    hdm: HashMap<String, NixSha256>,
+    outputs: HashMap<String, Vec<OutputName>>,
+}
+
 /// Returns all Quenix gRPC-backed builtins ready to register on `EvaluationBuilder`.
 pub fn quenix_builtins(backend: GrpcGlueBackend) -> Vec<(&'static str, Value)> {
     let backend = Rc::new(backend);
+    let drv_cache = Rc::new(RefCell::new(LocalDrvCache::default()));
     let current_time = backend.eval_io().current_time_unix();
 
     let mut out = Vec::with_capacity(18);
@@ -447,42 +461,364 @@ pub fn quenix_builtins(backend: GrpcGlueBackend) -> Vec<(&'static str, Value)> {
         }));
     }
 
-    // --- Derivation registration (ATerm/envelope built locally, registered in quenixd) ---
+    // --- Derivation registration (real ATerm built with nix-compat, registered in quenixd) ---
     {
         let b = Rc::clone(&backend);
-        out.push(make_builtin("derivationStrict", 1, move |_co, mut args| {
+        let cache = Rc::clone(&drv_cache);
+        out.push(make_builtin("derivationStrict", 1, move |co, mut args| {
             let b = Rc::clone(&b);
+            let cache = Rc::clone(&cache);
             async move {
-                let attrs = args.pop().unwrap().to_attrs()?;
-                let name = attrs
-                    .select_required("name")?
-                    .clone()
-                    .to_str()?
-                    .to_str()?
-                    .to_string();
-
-                let mut env = serde_json::Map::new();
-                for (k, v) in attrs.iter() {
-                    let key = k.to_str()?.to_string();
-                    match v {
-                        Value::String(s) => {
-                            env.insert(key, serde_json::Value::String(s.to_str()?.to_string()));
-                        }
-                        Value::Bool(flag) => {
-                            env.insert(key, serde_json::Value::Bool(*flag));
-                        }
-                        Value::Integer(n) => {
-                            env.insert(key, serde_json::Value::Number((*n).into()));
-                        }
-                        _ => {}
-                    }
+                let input_val = args.pop().unwrap();
+                if input_val.is_catchable() {
+                    return Ok(input_val);
                 }
-                let payload = serde_json::to_vec(&env).map_err(|e| {
-                    io_err(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                let input = input_val.to_attrs()?;
+
+                let name_val =
+                    generators::request_force(&co, input.select_required("name")?.clone()).await;
+                if name_val.is_catchable() {
+                    return Ok(name_val);
+                }
+                let name_str = name_val.to_str()?;
+                let name = name_str.to_str()?.to_string();
+                let drv_name = StorePathName::from_slice(name_str.as_bytes()).map_err(|err| {
+                    ErrorKind::Abort(format!("invalid derivation name '{name}': {err}"))
                 })?;
 
+                let ignore_nulls = match input.select("__ignoreNulls") {
+                    Some(v) => generators::request_force(&co, v.clone()).await.as_bool()?,
+                    None => false,
+                };
+
+                let mut structured_attrs: Option<BTreeMap<String, serde_json::Value>> =
+                    match input.select("__structuredAttrs") {
+                        Some(v) => generators::request_force(&co, v.clone())
+                            .await
+                            .as_bool()?
+                            .then_some(BTreeMap::new()),
+                        None => None,
+                    };
+
+                let mut drv = DerivationBuilder::default();
+                let mut input_context = NixContext::new();
+                let strong_import = CoercionKind {
+                    strong: true,
+                    import_paths: true,
+                };
+
+                for (arg_name, arg_value) in input.iter_sorted() {
+                    let arg_name = arg_name.to_str()?;
+                    let value = generators::request_force(&co, arg_value.clone()).await;
+                    if value.is_catchable() {
+                        return Ok(value);
+                    }
+                    if ignore_nulls && matches!(value, Value::Null) {
+                        continue;
+                    }
+
+                    match arg_name {
+                        "args" => {
+                            for arg in value.to_list()? {
+                                let s = match generators::request_string_coerce(
+                                    &co,
+                                    arg,
+                                    strong_import,
+                                )
+                                .await
+                                {
+                                    Ok(s) => s,
+                                    Err(c) => return Err(ErrorKind::CatchableError(c)),
+                                };
+                                input_context.mimic(&s);
+                                drv.arguments.push(s.to_str()?.to_owned());
+                            }
+                        }
+                        "outputs" => {
+                            let outputs = value.to_list()?;
+                            let mut output_names = Vec::with_capacity(outputs.len());
+                            for output in outputs {
+                                let output_name_s = generators::request_force(&co, output)
+                                    .await
+                                    .to_str()?;
+                                input_context.mimic(&output_name_s);
+                                let output_name: OutputName = output_name_s
+                                    .to_str()?
+                                    .parse()
+                                    .map_err(|err| ErrorKind::SnixError(std::sync::Arc::new(err)))?;
+                                output_names.push(output_name);
+                            }
+                            let mut outputs_set: BTreeSet<_> =
+                                output_names.iter().cloned().collect();
+                            if outputs_set.len() != output_names.len() {
+                                for output_name in &output_names {
+                                    if !outputs_set.remove(output_name) {
+                                        return Err(ErrorKind::Abort(format!(
+                                            "duplicate output name '{output_name}' in derivation '{name}'"
+                                        )));
+                                    }
+                                }
+                            }
+                            drv.outputs = OutputsBuilder::InputAddressed(outputs_set);
+
+                            match structured_attrs.as_mut() {
+                                Some(sa) => {
+                                    let names: Vec<serde_json::Value> = output_names
+                                        .iter()
+                                        .map(|n| serde_json::Value::String(n.to_string()))
+                                        .collect();
+                                    sa.insert(
+                                        arg_name.to_string(),
+                                        serde_json::Value::Array(names),
+                                    );
+                                }
+                                None => {
+                                    let joined: String = output_names
+                                        .iter()
+                                        .map(|n| n.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(" ");
+                                    if drv
+                                        .environment
+                                        .insert(arg_name.to_string(), BString::from(joined))
+                                        .is_some()
+                                    {
+                                        return Err(ErrorKind::Abort(format!(
+                                            "duplicate environment variable '{arg_name}' in derivation '{name}'"
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                        "builder" | "system" => {
+                            let val_str = match generators::request_string_coerce(
+                                &co,
+                                value,
+                                strong_import,
+                            )
+                            .await
+                            {
+                                Ok(s) => s,
+                                Err(c) => return Err(ErrorKind::CatchableError(c)),
+                            };
+                            input_context.mimic(&val_str);
+                            if arg_name == "builder" {
+                                val_str.to_str()?.clone_into(&mut drv.command);
+                            } else {
+                                val_str.to_str()?.clone_into(&mut drv.system);
+                            }
+                            if let Some(ref mut sa) = structured_attrs {
+                                sa.insert(
+                                    arg_name.to_string(),
+                                    serde_json::Value::String(val_str.to_str()?.to_owned()),
+                                );
+                            } else if drv
+                                .environment
+                                .insert(arg_name.to_string(), BString::from(val_str.as_bytes()))
+                                .is_some()
+                            {
+                                return Err(ErrorKind::Abort(format!(
+                                    "duplicate environment variable '{arg_name}' in derivation '{name}'"
+                                )));
+                            }
+                        }
+                        "__structuredAttrs" if structured_attrs.is_some() => continue,
+                        "__ignoreNulls" => continue,
+                        _ => {
+                            if arg_name == "__json" {
+                                return Err(ErrorKind::Abort(
+                                    "derivation attribute '__json' is reserved when using __structuredAttrs"
+                                        .to_string(),
+                                ));
+                            }
+                            match structured_attrs.as_mut() {
+                                Some(sa) => {
+                                    let (val_json, context) =
+                                        value.into_contextful_json(&co).await?;
+                                    input_context.extend(context);
+                                    sa.insert(arg_name.to_string(), val_json);
+                                }
+                                None => {
+                                    let val_str = match generators::request_string_coerce(
+                                        &co,
+                                        value,
+                                        strong_import,
+                                    )
+                                    .await
+                                    {
+                                        Ok(s) => s,
+                                        Err(c) => return Err(ErrorKind::CatchableError(c)),
+                                    };
+                                    input_context.mimic(&val_str);
+                                    if drv
+                                        .environment
+                                        .insert(
+                                            arg_name.to_string(),
+                                            BString::from(val_str.as_bytes()),
+                                        )
+                                        .is_some()
+                                    {
+                                        return Err(ErrorKind::Abort(format!(
+                                            "duplicate environment variable '{arg_name}' in derivation '{name}'"
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Fixed-output derivation fields.
+                let opt_str_field = |key: &str| -> Result<Option<String>, ErrorKind> {
+                    match input.select(key) {
+                        Some(v) => {
+                            let s = v.clone().to_str()?;
+                            let s = s.to_str()?;
+                            Ok((!s.is_empty()).then(|| s.to_string()))
+                        }
+                        None => Ok(None),
+                    }
+                };
+                if let Some(hash_str) = opt_str_field("outputHash")? {
+                    if !drv.outputs.is_single() && !drv.outputs.contains(&OutputName::out()) {
+                        return Err(ErrorKind::Abort(
+                            "fixed-output derivation must have a single 'out' output".to_string(),
+                        ));
+                    }
+                    let mode = opt_str_field("outputHashMode")?
+                        .map(|s| s.parse().map_err(|err| ErrorKind::SnixError(std::sync::Arc::new(err))))
+                        .transpose()?
+                        .unwrap_or_default();
+                    let want_algo: Option<NixHashAlgo> = opt_str_field("outputHashAlgo")?
+                        .map(|s| s.parse().map_err(|err| ErrorKind::SnixError(std::sync::Arc::new(err))))
+                        .transpose()?;
+                    let hash = NixHash::from_str(&hash_str, want_algo)
+                        .map_err(|err| ErrorKind::SnixError(std::sync::Arc::new(err)))?;
+                    if let Some(rest) = hash_str.strip_prefix(hash.algo().sri_prefix())
+                        && data_encoding::BASE64.encode_len(hash.algo().digest_length())
+                            != rest.len()
+                    {
+                        generators::emit_warning_kind(&co, WarningKind::SRIHashWrongPadding).await;
+                    }
+                    drv.outputs = OutputsBuilder::Fixed(OutputHash { mode, hash });
+                }
+
+                for output_name in drv.outputs.names() {
+                    if drv.environment.remove(output_name.as_str()).is_some() {
+                        generators::emit_warning_kind(
+                            &co,
+                            WarningKind::ShadowedOutput(output_name.to_string()),
+                        )
+                        .await;
+                    }
+                }
+
+                if let Some(sa) = structured_attrs {
+                    let json_str = serde_json::to_string(&sa).map_err(|e| {
+                        io_err(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                    })?;
+                    drv.environment
+                        .insert("__json".to_string(), BString::from(json_str));
+                }
+
+                // Populate input sources & input derivations from NixContext.
+                {
+                    let c = cache.borrow();
+                    for element in input_context.iter() {
+                        match element {
+                            NixContextElement::Plain(source) => {
+                                let sp = StorePath::from_absolute_path(source.as_bytes())
+                                    .map_err(|e| {
+                                        ErrorKind::Abort(format!(
+                                            "invalid input source store path '{source}': {e}"
+                                        ))
+                                    })?;
+                                drv.input_sources.insert(sp);
+                            }
+                            NixContextElement::Single {
+                                name: out_name,
+                                derivation: drv_str,
+                            } => {
+                                let (derivation, _) = StorePath::from_absolute_path_full(drv_str)
+                                    .map_err(|e| {
+                                        ErrorKind::Abort(format!(
+                                            "invalid input derivation path '{drv_str}': {e}"
+                                        ))
+                                    })?;
+                                let out_name: OutputName = out_name
+                                    .parse()
+                                    .map_err(|e| ErrorKind::SnixError(std::sync::Arc::new(e)))?;
+                                match drv.input_derivations.entry(derivation) {
+                                    btree_map::Entry::Vacant(e) => {
+                                        e.insert(BTreeSet::from([out_name]));
+                                    }
+                                    btree_map::Entry::Occupied(mut e) => {
+                                        e.get_mut().insert(out_name);
+                                    }
+                                }
+                            }
+                            NixContextElement::Derivation(drv_path) => {
+                                let (derivation, _) = StorePath::from_absolute_path_full(drv_path)
+                                    .map_err(|e| {
+                                        ErrorKind::Abort(format!(
+                                            "invalid derivation context path '{drv_path}': {e}"
+                                        ))
+                                    })?;
+                                let out_names = c
+                                    .outputs
+                                    .get(drv_path)
+                                    .cloned()
+                                    .unwrap_or_else(|| vec![OutputName::out()]);
+                                match drv.input_derivations.entry(derivation.clone()) {
+                                    btree_map::Entry::Vacant(e) => {
+                                        e.insert(out_names.into_iter().collect());
+                                    }
+                                    btree_map::Entry::Occupied(mut e) => {
+                                        e.get_mut().extend(out_names);
+                                    }
+                                }
+                                drv.input_sources.insert(derivation);
+                            }
+                        }
+                    }
+                }
+
+                // Compute verified Derivation (exact C++ Nix output paths & ATerm bytes).
+                let verified = {
+                    let c = cache.borrow();
+                    drv.build(
+                        drv_name,
+                        lookup_fn(|p| c.hdm.get(&p.to_absolute_path()).copied()),
+                    )
+                    .map_err(|e| ErrorKind::SnixError(std::sync::Arc::new(e)))?
+                };
+
+                let drv_path_abs = verified.drv_path().to_absolute_path();
+                let aterm_bytes = verified.to_aterm_bytes();
+
+                // Compute and cache HDM + output names for downstream derivations.
+                let hdm_opt = {
+                    let c = cache.borrow();
+                    verified
+                        .hash_derivation_modulo(lookup_fn(|p| {
+                            c.hdm.get(&p.to_absolute_path()).copied()
+                        }))
+                        .ok()
+                };
+                {
+                    let mut c = cache.borrow_mut();
+                    if let Some(hdm) = hdm_opt {
+                        c.hdm.insert(drv_path_abs.clone(), hdm);
+                    }
+                    c.outputs.insert(
+                        drv_path_abs.clone(),
+                        verified.outputs().names().cloned().collect(),
+                    );
+                }
+
+                // Register real ATerm bytes in `quenixd` (`BuildScheduler::known_paths`).
                 let reg = b
-                    .register_derivation(&name, Bytes::from(payload))
+                    .register_derivation(&name, Bytes::from(aterm_bytes))
                     .map_err(io_err)?;
 
                 let mut result: Vec<(NixString, Value)> = vec![(
