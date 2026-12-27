@@ -912,8 +912,26 @@ fn ensure_allowed_root(roots: &mut Vec<String>, path: &Path) {
 
 fn ensure_flake_allowed_root(roots: &mut Vec<String>, flake_ref: &ParsedFlakeRef) {
     if let Some(root) = flake_ref.local_root() {
-        ensure_allowed_root(roots, &root);
+        let abs = if root.is_absolute() {
+            root
+        } else if let Ok(cwd) = std::env::current_dir() {
+            cwd.join(root)
+        } else {
+            root
+        };
+        let canon = std::fs::canonicalize(&abs).unwrap_or(abs);
+        ensure_allowed_root(roots, &canon);
     }
+}
+
+async fn read_local_flake_async(
+    eval_io: &GrpcEvalIO,
+    flake_ref: &ParsedFlakeRef,
+) -> Result<quenix_flake::FlakeSource, Box<dyn std::error::Error>> {
+    let io = eval_io.clone();
+    let fref = flake_ref.clone();
+    let src = tokio::task::spawn_blocking(move || read_local_flake(&io, &fref)).await??;
+    Ok(src)
 }
 
 async fn eval_flake_installable(
@@ -924,7 +942,7 @@ async fn eval_flake_installable(
     show_warnings: bool,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let local_src = if inst.flake_ref.local_root().is_some() {
-        Some(read_local_flake(&sess.eval_io, &inst.flake_ref)?)
+        Some(read_local_flake_async(&sess.eval_io, &inst.flake_ref).await?)
     } else {
         None
     };
@@ -1068,7 +1086,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ref inst) = parsed_inst {
                 ensure_flake_allowed_root(&mut allowed_roots, &inst.flake_ref);
             }
-            let mut sess = SessionGuard::open(daemon_addr, cli.pure, allowed_roots).await?;
+            let pure = cli.pure || parsed_inst.is_some();
+            let mut sess = SessionGuard::open(daemon_addr, pure, allowed_roots).await?;
             let specs = if let Some(ref inst) = parsed_inst {
                 let sys = system.unwrap_or_else(default_system);
                 let rendered = eval_flake_installable(
@@ -1146,7 +1165,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ref inst) = parsed_inst {
                 ensure_flake_allowed_root(&mut allowed_roots, &inst.flake_ref);
             }
-            let mut sess = SessionGuard::open(daemon_addr, cli.pure, allowed_roots).await?;
+            let pure = cli.pure || parsed_inst.is_some();
+            let mut sess = SessionGuard::open(daemon_addr, pure, allowed_roots).await?;
             let specs = if let Some(ref inst) = parsed_inst {
                 let sys = system.unwrap_or_else(default_system);
                 let kind = match inst.attr_path.first().map(|s| s.as_str()) {
@@ -1204,7 +1224,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ref inst) = parsed_inst {
                 ensure_flake_allowed_root(&mut allowed_roots, &inst.flake_ref);
             }
-            let mut sess = SessionGuard::open(daemon_addr, cli.pure, allowed_roots).await?;
+            let pure = cli.pure || parsed_inst.is_some();
+            let mut sess = SessionGuard::open(daemon_addr, pure, allowed_roots).await?;
             let specs = if let Some(ref inst) = parsed_inst {
                 let sys = system.unwrap_or_else(default_system);
                 let rendered = eval_flake_installable(
@@ -1257,7 +1278,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ref inst) = parsed_inst {
                 ensure_flake_allowed_root(&mut allowed_roots, &inst.flake_ref);
             }
-            let mut sess = SessionGuard::open(daemon_addr, cli.pure, allowed_roots).await?;
+            let pure = cli.pure || parsed_inst.is_some();
+            let mut sess = SessionGuard::open(daemon_addr, pure, allowed_roots).await?;
             let specs = if let Some(ref inst) = parsed_inst {
                 let sys = system.unwrap_or_else(default_system);
                 let rendered = eval_flake_installable(
@@ -1303,9 +1325,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let raw = installable.unwrap_or_else(|| ".".to_string());
                 let inst = Installable::parse(&raw)?;
                 ensure_flake_allowed_root(&mut allowed_roots, &inst.flake_ref);
-                let sess = SessionGuard::open(daemon_addr, cli.pure, allowed_roots).await?;
+                let sess = SessionGuard::open(daemon_addr, true, allowed_roots).await?;
                 if inst.flake_ref.local_root().is_some() {
-                    let src = read_local_flake(&sess.eval_io, &inst.flake_ref)?;
+                    let src = read_local_flake_async(&sess.eval_io, &inst.flake_ref).await?;
                     let meta = local_metadata_json(&src);
                     if json {
                         println!("{}", serde_json::to_string_pretty(&meta)?);
@@ -1345,7 +1367,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         cli.show_warnings,
                     )
                     .await?;
-                    println!("{rendered}");
+                    let trimmed = rendered.trim();
+                    let unwrapped = if trimmed.starts_with('"') && trimmed.ends_with('"') {
+                        serde_json::from_str::<String>(trimmed).unwrap_or_else(|_| trimmed.to_string())
+                    } else {
+                        trimmed.to_string()
+                    };
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&unwrapped) {
+                        println!("{}", serde_json::to_string_pretty(&val)?);
+                    } else {
+                        println!("{unwrapped}");
+                    }
                 }
                 sess.close().await;
             }
@@ -1357,7 +1389,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let raw = installable.unwrap_or_else(|| ".".to_string());
                 let inst = Installable::parse(&raw)?;
                 ensure_flake_allowed_root(&mut allowed_roots, &inst.flake_ref);
-                let sess = SessionGuard::open(daemon_addr, cli.pure, allowed_roots).await?;
+                let sess = SessionGuard::open(daemon_addr, true, allowed_roots).await?;
                 let sys = system.unwrap_or_else(default_system);
                 let rendered = eval_flake_installable(
                     &sess,
@@ -1394,7 +1426,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } => {
                 let inst = Installable::parse(&installable)?;
                 ensure_flake_allowed_root(&mut allowed_roots, &inst.flake_ref);
-                let sess = SessionGuard::open(daemon_addr, cli.pure, allowed_roots).await?;
+                let sess = SessionGuard::open(daemon_addr, true, allowed_roots).await?;
                 let sys = system.unwrap_or_else(default_system);
                 let rendered = eval_flake_installable(
                     &sess,
@@ -1417,8 +1449,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let raw = installable.unwrap_or_else(|| ".".to_string());
                 let inst = Installable::parse(&raw)?;
                 ensure_flake_allowed_root(&mut allowed_roots, &inst.flake_ref);
-                let sess = SessionGuard::open(daemon_addr, cli.pure, allowed_roots).await?;
-                let src = read_local_flake(&sess.eval_io, &inst.flake_ref)?;
+                let sess = SessionGuard::open(daemon_addr, true, allowed_roots).await?;
+                let src = read_local_flake_async(&sess.eval_io, &inst.flake_ref).await?;
                 match src.lock {
                     Some(lock) => println!("{}", lock.to_pretty_json()?),
                     None => {
@@ -1437,7 +1469,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let raw = installable.unwrap_or_else(|| ".".to_string());
                 let inst = Installable::parse(&raw)?;
                 ensure_flake_allowed_root(&mut allowed_roots, &inst.flake_ref);
-                let mut sess = SessionGuard::open(daemon_addr, cli.pure, allowed_roots).await?;
+                let mut sess = SessionGuard::open(daemon_addr, true, allowed_roots).await?;
                 let sys = system.unwrap_or_else(default_system);
                 let rendered = eval_flake_installable(
                     &sess,

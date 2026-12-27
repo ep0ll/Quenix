@@ -162,11 +162,12 @@ impl ParsedFlakeRef {
             || raw.starts_with('/')
         {
             let (path_str, dir) = split_query_dir(&raw);
+            let path = PathBuf::from(path_str);
             return Ok(Self {
                 raw,
                 dir,
                 kind: ParsedFlakeKind::LocalPath {
-                    path: PathBuf::from(path_str),
+                    path,
                     rev: None,
                     nar_hash: None,
                     rev_count: None,

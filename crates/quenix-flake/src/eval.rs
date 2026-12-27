@@ -24,9 +24,10 @@ pub fn read_local_flake(
     eval_io: &GrpcEvalIO,
     flake_ref: &ParsedFlakeRef,
 ) -> Result<FlakeSource, FlakeError> {
-    let root_dir = flake_ref.local_root().ok_or_else(|| {
+    let raw_root = flake_ref.local_root().ok_or_else(|| {
         FlakeError::UnsupportedRef("read_local_flake requires a local path flake ref".to_string())
     })?;
+    let root_dir = resolve_local_path(&raw_root, eval_io.session_current_dir());
     let effective_dir = match &flake_ref.dir {
         Some(sub) => root_dir.join(sub),
         None => root_dir.clone(),
@@ -35,7 +36,7 @@ pub fn read_local_flake(
     let mut flake_nix = String::new();
     eval_io
         .open(&flake_nix_path)
-        .map_err(|e| FlakeError::Io(format!("{}: {e}", flake_nix_path.display())))?
+        .map_err(|e| FlakeError::Io(e.to_string()))?
         .read_to_string(&mut flake_nix)
         .map_err(|e| FlakeError::Io(format!("{}: {e}", flake_nix_path.display())))?;
 
@@ -85,17 +86,16 @@ pub fn build_flake_eval_expr(
             .as_ref()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| ".".to_string());
-        let subdir_expr = match &src.subdir {
-            Some(sub) => format!(" + \"/{sub}\""),
-            None => String::new(),
+        let flake_nix_path = match &src.subdir {
+            Some(sub) => format!("{root_str}/{sub}/flake.nix"),
+            None => format!("{root_str}/flake.nix"),
         };
-        let nodes_nix = match &src.lock {
-            Some(lock) => build_lock_nodes_nix(lock)?,
-            None => "__node_root = __self_node;".to_string(),
-        };
-        let root_binding = match &src.lock {
-            Some(lock) => format!("__node_{}", sanitize_ident(&lock.root)),
-            None => "__self_node".to_string(),
+        let (nodes_nix, root_inputs_expr) = match &src.lock {
+            Some(lock) => (
+                build_lock_nodes_nix(lock)?,
+                format!("__node_{}.inputs", sanitize_ident(&lock.root)),
+            ),
+            None => (String::new(), "{ }".to_string()),
         };
 
         let expr = format!(
@@ -104,8 +104,9 @@ pub fn build_flake_eval_expr(
     outPath = builtins.path {{ path = {root_q}; }};
     narHash = "";
     lastModified = 0;
+    lastModifiedDate = "19700101000000";
   }};
-  __flake = import (builtins.toPath ((toString __src.outPath){subdir_expr} + "/flake.nix"));
+  __flake = import (builtins.toPath {flake_nix_q});
   __loadFlake = src:
     let
       f = import (builtins.toPath ((toString src.outPath) + "/flake.nix"));
@@ -115,7 +116,7 @@ pub fn build_flake_eval_expr(
       let
         f = __loadFlake src;
         __outputs = f.outputs (inputs // {{ self = __self; }});
-        __self = src // {{
+        __self = __outputs // src // {{
           inherit inputs;
           outputs = __outputs;
           sourceInfo = src;
@@ -124,9 +125,10 @@ pub fn build_flake_eval_expr(
       in __self
     else
       src // {{ sourceInfo = src; }};
-  __self_outputs = __flake.outputs ({root_binding}.inputs // {{ self = __self_node; }});
-  __self_node = __src // {{
-    inputs = if builtins.hasAttr "inputs" {root_binding} then {root_binding}.inputs else {{}};
+  __root_inputs = {root_inputs_expr};
+  __self_outputs = __flake.outputs (__root_inputs // {{ self = __self_node; }});
+  __self_node = __self_outputs // __src // {{
+    inputs = __root_inputs;
     outputs = __self_outputs;
     sourceInfo = __src;
     _type = "flake";
@@ -136,6 +138,7 @@ pub fn build_flake_eval_expr(
 in
 {tail_expr}"#,
             root_q = nix_quote(&root_str),
+            flake_nix_q = nix_quote(&flake_nix_path),
         );
         return Ok(expr);
     }
@@ -158,35 +161,7 @@ in
   __fetchLocked = locked:
     let
       t = locked.type;
-    in if t == "github" then
-      let
-        host = locked.host or "github.com";
-        rev = locked.rev or (locked.ref or "HEAD");
-        url = if host == "github.com"
-          then "https://api.github.com/repos/${{locked.owner}}/${{locked.repo}}/tarball/${{rev}}"
-          else "https://${{host}}/api/v3/repos/${{locked.owner}}/${{locked.repo}}/tarball/${{rev}}";
-        args = {{ type = "tarball"; inherit url; }}
-          // (if locked ? narHash then {{ narHash = locked.narHash; }} else {{}});
-      in (builtins.fetchTree args) // (if locked ? rev then {{ rev = locked.rev; shortRev = builtins.substring 0 7 locked.rev; }} else {{}})
-        // (if locked ? lastModified then {{ lastModified = locked.lastModified; }} else {{}})
-        // (if locked ? revCount then {{ revCount = locked.revCount; }} else {{}})
-    else if t == "gitlab" then
-      let
-        host = locked.host or "gitlab.com";
-        rev = locked.rev or (locked.ref or "HEAD");
-        url = "https://${{host}}/api/v4/projects/${{locked.owner}}%2F${{locked.repo}}/repository/archive.tar.gz?sha=${{rev}}";
-        args = {{ type = "tarball"; inherit url; }}
-          // (if locked ? narHash then {{ narHash = locked.narHash; }} else {{}});
-      in (builtins.fetchTree args) // (if locked ? rev then {{ rev = locked.rev; shortRev = builtins.substring 0 7 locked.rev; }} else {{}})
-    else if t == "sourcehut" then
-      let
-        host = locked.host or "git.sr.ht";
-        rev = locked.rev or (locked.ref or "HEAD");
-        url = "https://${{host}}/${{locked.owner}}/${{locked.repo}}/archive/${{rev}}.tar.gz";
-        args = {{ type = "tarball"; inherit url; }}
-          // (if locked ? narHash then {{ narHash = locked.narHash; }} else {{}});
-      in (builtins.fetchTree args) // (if locked ? rev then {{ rev = locked.rev; shortRev = builtins.substring 0 7 locked.rev; }} else {{}})
-    else if t == "git" || t == "hg" || t == "tarball" || t == "file" then
+    in if t == "github" || t == "gitlab" || t == "sourcehut" || t == "git" || t == "hg" || t == "tarball" || t == "file" then
       builtins.fetchTree locked
     else if t == "path" then
       {{ outPath = builtins.path {{ path = locked.path; }}; narHash = locked.narHash or ""; lastModified = locked.lastModified or 0; }}
@@ -211,7 +186,7 @@ in
       let
         f = import (builtins.toPath ((toString src.outPath) + (if locked ? dir then "/" + locked.dir else "") + "/flake.nix"));
         __out = f.outputs (inputs // {{ self = __this; }});
-        __this = src // {{
+        __this = __out // src // {{
           inherit inputs;
           outputs = __out;
           sourceInfo = src;
@@ -221,7 +196,7 @@ in
     else src // {{ sourceInfo = src; }};
   __rootInputs = builtins.mapAttrs (inName: inRef: __evalNode (__resolveRef __lock.root inRef)) (__lock.nodes.${{__lock.root}}.inputs or {{}});
   __self_outputs = __flake.outputs (__rootInputs // {{ self = __self_node; }});
-  __self_node = __src // {{
+  __self_node = __self_outputs // __src // {{
     inputs = __rootInputs;
     outputs = __self_outputs;
     sourceInfo = __src;

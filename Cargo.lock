@@ -3118,6 +3118,7 @@ dependencies = [
  "indicatif 0.17.11",
  "landlock",
  "quenix-eval-client",
+ "quenix-flake",
  "quenix-proto",
  "serde",
  "serde_json",
@@ -3151,6 +3152,18 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tonic",
+ "url",
+]
+
+[[package]]
+name = "quenix-flake"
+version = "0.1.0"
+dependencies = [
+ "nix-compat",
+ "quenix-eval-client",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
  "url",
 ]
 

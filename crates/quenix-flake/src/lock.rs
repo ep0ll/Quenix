@@ -361,7 +361,7 @@ mod tests {
                         "owner": "NixOS",
                         "repo": "nixpkgs",
                         "rev": "0123456789abcdef",
-                        "narHash": "sha256-test="
+                        "narHash": "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
                     }
                 },
                 "utils": {

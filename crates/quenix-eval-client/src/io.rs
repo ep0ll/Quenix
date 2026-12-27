@@ -219,7 +219,12 @@ impl EvalIO for GrpcEvalIO {
 
         let exists = match self.rt.block_on(client.path_exists(req)) {
             Ok(resp) => resp.into_inner().exists,
-            Err(status) if status.code() == tonic::Code::NotFound => false,
+            Err(status)
+                if status.code() == tonic::Code::NotFound
+                    || status.code() == tonic::Code::PermissionDenied =>
+            {
+                false
+            }
             Err(status) => return Err(status_to_io_error(status)),
         };
         self.cache
