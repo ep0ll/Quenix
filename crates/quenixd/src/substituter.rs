@@ -1,164 +1,75 @@
 //! HTTP binary-cache substituter and local store materialization for `quenixd`.
 //!
-//! Uses system `curl` and standard decompressors (`xz`, `zstd`, `gzip`, `bzip2`) so
-//! `quenixd` requires no extra HTTP/TLS or compression crate dependencies.
+//! Uses a shared pooled `reqwest::Client` with keep-alive, `nix_compat::narinfo::NarInfo`
+//! parsing, and in-process streaming decompression (`async-compression` + `tokio-util`)
+//! matching `snix-store`'s `NixHTTPPathInfoService`—no `curl` or decompressor subprocesses.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
+use futures::TryStreamExt;
 use futures::future::join_all;
+use nix_compat::narinfo::{NarInfo, Signature};
 use nix_compat::nixbase32;
-use nix_compat::nixhash::{CAHash, NixHash};
+use nix_compat::nixhash::NixHash;
 use nix_compat::store_path::StorePath;
+use reqwest::StatusCode;
 use snix_castore::Node;
 use snix_castore::blob_engine::BlobEngine;
 use snix_castore::directoryservice::DirectoryService;
 use snix_store::nar::ingest_nar_and_hash;
 use snix_store::path_info::PathInfo;
 use snix_store::pathinfoservice::PathInfoService;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
+use url::Url;
 
 use crate::session::DaemonServices;
 
-#[derive(Debug, Clone)]
-pub struct NarInfo {
-    pub store_path: String,
-    pub url: String,
-    pub compression: String,
-    pub nar_hash: [u8; 32],
-    pub nar_size: u64,
-    pub references: Vec<String>,
-    pub deriver: Option<String>,
-    pub ca: Option<String>,
-}
-
-/// Parses a Nix `.narinfo` document into a [`NarInfo`].
-pub fn parse_narinfo(text: &str, store_dir: &str) -> Result<NarInfo, String> {
-    let mut fields: HashMap<&str, &str> = HashMap::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            fields.insert(k.trim(), v.trim());
-        }
-    }
-
-    let store_path = fields
-        .get("StorePath")
-        .ok_or_else(|| "narinfo missing StorePath".to_string())?
-        .to_string();
-    let url = fields
-        .get("URL")
-        .ok_or_else(|| "narinfo missing URL".to_string())?
-        .to_string();
-    let compression = fields
-        .get("Compression")
-        .copied()
-        .unwrap_or("none")
-        .to_lowercase();
-    let nar_size: u64 = fields
-        .get("NarSize")
-        .ok_or_else(|| "narinfo missing NarSize".to_string())?
-        .parse()
-        .map_err(|e| format!("invalid NarSize: {e}"))?;
-
-    let nar_hash_raw = fields
-        .get("NarHash")
-        .ok_or_else(|| "narinfo missing NarHash".to_string())?;
-    let nar_hash_str = nar_hash_raw
-        .strip_prefix("sha256:")
-        .or_else(|| nar_hash_raw.strip_prefix("sha256-"))
-        .ok_or_else(|| format!("unsupported NarHash algorithm: {nar_hash_raw}"))?;
-    let nar_hash = if nar_hash_str.len() == 52 {
-        nixbase32::decode_fixed(nar_hash_str)
-            .map_err(|e| format!("invalid nixbase32 NarHash: {e}"))?
-    } else if nar_hash_str.len() == 64 {
-        data_encoding::HEXLOWER
-            .decode(nar_hash_str.as_bytes())
-            .map_err(|e| format!("invalid hex NarHash: {e}"))?
-            .try_into()
-            .map_err(|_| "hex NarHash must be 32 bytes".to_string())?
-    } else {
-        data_encoding::BASE64
-            .decode(nar_hash_str.as_bytes())
-            .map_err(|e| format!("invalid base64 NarHash: {e}"))?
-            .try_into()
-            .map_err(|_| "base64 NarHash must be 32 bytes".to_string())?
-    };
-
-    let prefix = store_dir.trim_end_matches('/');
-    let references = fields
-        .get("References")
-        .map(|s| {
-            s.split_whitespace()
-                .filter(|r| !r.is_empty())
-                .map(|r| {
-                    if r.starts_with('/') {
-                        r.to_string()
-                    } else {
-                        format!("{prefix}/{r}")
-                    }
-                })
-                .collect()
+fn http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent(concat!("quenixd/", env!("CARGO_PKG_VERSION")))
+                .pool_max_idle_per_host(16)
+                .connect_timeout(Duration::from_secs(15))
+                .timeout(Duration::from_secs(300))
+                .build()
+                .map_err(|e| format!("failed to build reqwest client: {e}"))
         })
-        .unwrap_or_default();
-
-    let deriver = fields
-        .get("Deriver")
-        .copied()
-        .filter(|d| !d.is_empty() && *d != "unknown-deriver")
-        .map(|d| {
-            if d.starts_with('/') {
-                d.to_string()
-            } else {
-                format!("{prefix}/{d}")
-            }
-        });
-
-    let ca = fields
-        .get("CA")
-        .copied()
-        .filter(|c| !c.is_empty())
-        .map(ToString::to_string);
-
-    Ok(NarInfo {
-        store_path,
-        url,
-        compression,
-        nar_hash,
-        nar_size,
-        references,
-        deriver,
-        ca,
-    })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
-async fn fetch_narinfo(substituter: &str, hash_part: &str, store_dir: &str) -> Option<NarInfo> {
-    let base = substituter.trim_end_matches('/');
-    let url = format!("{base}/{hash_part}.narinfo");
-    let out = Command::new("curl")
-        .args(["-fsSL", "--max-time", "30", &url])
-        .output()
-        .await
-        .ok()?;
-    if !out.status.success() {
+async fn fetch_narinfo_text(substituter: &str, hash_part: &str) -> Option<(Url, String)> {
+    let client = http_client().ok()?;
+    let mut base_url = Url::parse(substituter).ok()?;
+    if !base_url.path().ends_with('/') {
+        let with_slash = format!("{}/", base_url.path());
+        base_url.set_path(&with_slash);
+    }
+    let narinfo_url = base_url.join(&format!("{hash_part}.narinfo")).ok()?;
+    let resp = client.get(narinfo_url).send().await.ok()?;
+    // Match Nix/Snix behavior: treat 404 and 403 as cache miss.
+    if resp.status() == StatusCode::NOT_FOUND || resp.status() == StatusCode::FORBIDDEN {
         return None;
     }
-    let text = String::from_utf8(out.stdout).ok()?;
-    parse_narinfo(&text, store_dir).ok()
+    if !resp.status().is_success() {
+        return None;
+    }
+    let text = resp.text().await.ok()?;
+    Some((base_url, text))
 }
 
 /// Attempts to satisfy `store_path` by checking:
 /// 1. `services.path_info_service` (already cached in daemon)
 /// 2. Already present on disk under `store_dir` (e.g. from C++ Nix)
-/// 3. Configured HTTP binary cache `substituters` (recursively fetching references)
+/// 3. Configured HTTP binary cache `substituters` (recursively fetching references in parallel)
 ///
 /// Returns `Ok(Some(PathInfo))` if the path was found/substituted, or `Ok(None)` otherwise.
 pub async fn substitute_or_adopt(
@@ -200,7 +111,7 @@ fn substitute_recursive<'a>(
             return Ok(Some(existing));
         }
 
-        // If the path already exists on the host `/nix/store`, return a synthetic/verified PathInfo
+        // If the path already exists on the host `/nix/store`, ingest into castore
         // without re-downloading.
         let disk_path = Path::new(store_dir.trim_end_matches('/')).join(sp.to_string());
         if disk_path.exists() {
@@ -212,12 +123,19 @@ fn substitute_recursive<'a>(
                 None::<&snix_castore::refscan::ReferenceScanner<Vec<u8>>>,
             )
             .await
-            .map_err(|e| format!("failed to ingest existing store path {}: {e}", disk_path.display()))?;
+            .map_err(|e| {
+                format!(
+                    "failed to ingest existing store path {}: {e}",
+                    disk_path.display()
+                )
+            })?;
             let (nar_size, nar_sha256) = services
                 .nar_calculation_service
                 .calculate_nar(&node)
                 .await
-                .map_err(|e| format!("failed to calculate NAR for {}: {e}", disk_path.display()))?;
+                .map_err(|e| {
+                    format!("failed to calculate NAR for {}: {e}", disk_path.display())
+                })?;
             let info = PathInfo {
                 store_path: sp.clone(),
                 node,
@@ -241,22 +159,32 @@ fn substitute_recursive<'a>(
         }
 
         let hash_part = nixbase32::encode(sp.digest());
-        let mut found: Option<(String, NarInfo)> = None;
+        let mut found: Option<(Url, String)> = None;
         for sub in &services.substituters {
-            if let Some(ni) = fetch_narinfo(sub, &hash_part, store_dir).await {
-                found = Some((sub.clone(), ni));
+            if let Some(res) = fetch_narinfo_text(sub, &hash_part).await {
+                found = Some(res);
                 break;
             }
         }
 
-        let Some((sub_url, narinfo)) = found else {
+        let Some((base_url, narinfo_text)) = found else {
             return Ok(None);
         };
 
+        let narinfo = NarInfo::parse(&narinfo_text)
+            .map_err(|e| format!("failed to parse narinfo for {sp_abs}: {e}"))?;
+
+        if narinfo.store_path.digest() != sp.digest() {
+            return Err(format!(
+                "narinfo store path digest mismatch for {sp_abs}: got {}",
+                narinfo.store_path
+            ));
+        }
+
         tracing::info!(
             store_path = %narinfo.store_path,
-            substituter = %sub_url,
-            compression = %narinfo.compression,
+            substituter = %base_url,
+            compression = ?narinfo.compression,
             "substituting store path from binary cache"
         );
 
@@ -264,139 +192,73 @@ fn substitute_recursive<'a>(
         let ref_paths: Vec<StorePath> = narinfo
             .references
             .iter()
-            .filter(|ref_str| *ref_str != &narinfo.store_path)
-            .filter_map(|ref_str| StorePath::from_absolute_path_full(ref_str).ok().map(|(p, _)| p))
+            .filter(|r| r.digest() != narinfo.store_path.digest())
+            .map(|r| r.to_owned())
             .collect();
         let ref_futs = ref_paths.iter().map(|ref_sp| {
             let visited = visited.clone();
-            async move {
-                substitute_recursive(services, store_dir, ref_sp, visited).await
-            }
+            async move { substitute_recursive(services, store_dir, ref_sp, visited).await }
         });
         for res in join_all(ref_futs).await {
             let _ = res?;
         }
-        let references = ref_paths;
 
-        let base = sub_url.trim_end_matches('/');
-        let nar_url = if narinfo.url.starts_with("http://") || narinfo.url.starts_with("https://") {
-            narinfo.url.clone()
-        } else {
-            format!("{base}/{}", narinfo.url.trim_start_matches('/'))
-        };
+        let nar_url = base_url
+            .join(narinfo.url)
+            .map_err(|e| format!("invalid NAR URL '{}': {e}", narinfo.url))?;
 
-        let mut curl_cmd = Command::new("curl");
-        curl_cmd
-            .args(["-fsSL", "--max-time", "300", &nar_url])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut curl_child = curl_cmd
-            .spawn()
-            .map_err(|e| format!("failed to spawn curl for {nar_url}: {e}"))?;
-        let mut curl_stdout = curl_child
-            .stdout
-            .take()
-            .ok_or_else(|| "failed to capture curl stdout".to_string())?;
-
-        let ca = narinfo
-            .ca
-            .as_deref()
-            .and_then(CAHash::from_nix_hex_str);
-
-        let decomp_bin = match narinfo.compression.as_str() {
-            "none" | "" => None,
-            "xz" => Some(("xz", vec!["-dc"])),
-            "zstd" => Some(("zstd", vec!["-dc"])),
-            "gzip" | "gz" => Some(("gzip", vec!["-dc"])),
-            "bzip2" | "bz2" => Some(("bzip2", vec!["-dc"])),
-            other => {
-                let _ = curl_child.kill().await;
-                return Err(format!("unsupported NAR compression '{other}' for {nar_url}"));
-            }
-        };
-
-        let (root_node, actual_sha256, actual_size) = if let Some((bin, args)) = decomp_bin {
-            let mut dec_child = Command::new(bin)
-                .args(args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| format!("failed to spawn {bin}: {e}"))?;
-            let mut dec_stdin = dec_child
-                .stdin
-                .take()
-                .ok_or_else(|| format!("failed to capture {bin} stdin"))?;
-            let mut dec_stdout = dec_child
-                .stdout
-                .take()
-                .ok_or_else(|| format!("failed to capture {bin} stdout"))?;
-
-            let pipe_task = tokio::spawn(async move {
-                let mut buf = vec![0u8; 64 * 1024];
-                loop {
-                    let n = curl_stdout
-                        .read(&mut buf)
-                        .await
-                        .map_err(|e| format!("curl read error: {e}"))?;
-                    if n == 0 {
-                        break;
-                    }
-                    dec_stdin
-                        .write_all(&buf[..n])
-                        .await
-                        .map_err(|e| format!("{bin} write error: {e}"))?;
-                }
-                let _ = dec_stdin.shutdown().await;
-                Ok::<(), String>(())
-            });
-
-            let ingest_res = ingest_nar_and_hash(
-                services.blob_engine.clone(),
-                &services.directory_service,
-                &mut dec_stdout,
-                &ca,
-            )
+        let client = http_client()?;
+        let resp = client
+            .get(nar_url.clone())
+            .send()
             .await
-            .map_err(|e| format!("NAR ingestion failed for {nar_url}: {e}"));
+            .map_err(|e| format!("failed to request NAR {nar_url}: {e}"))?;
 
-            pipe_task
-                .await
-                .map_err(|e| format!("pipe task panicked: {e}"))??;
-            let curl_status = curl_child
-                .wait()
-                .await
-                .map_err(|e| format!("curl wait failed: {e}"))?;
-            let dec_status = dec_child
-                .wait()
-                .await
-                .map_err(|e| format!("{bin} wait failed: {e}"))?;
-            if !curl_status.success() {
-                return Err(format!("curl failed with status {curl_status} for {nar_url}"));
+        if !resp.status().is_success() {
+            return Err(format!(
+                "failed to request NAR {nar_url}: status {}",
+                resp.status()
+            ));
+        }
+
+        let body_reader = tokio_util::io::StreamReader::new(resp.bytes_stream().map_err(|e| {
+            let e = e.without_url();
+            io::Error::new(io::ErrorKind::BrokenPipe, e.to_string())
+        }));
+
+        // In-process streaming decompression matching `snix-store`'s `NixHTTPPathInfoService`.
+        let mut reader: Box<dyn AsyncRead + Send + Unpin> = match narinfo.compression {
+            None | Some("none") => Box::new(body_reader),
+            Some("bzip2") | Some("bz2") => {
+                Box::new(async_compression::tokio::bufread::BzDecoder::new(body_reader))
             }
-            if !dec_status.success() {
-                return Err(format!("{bin} failed with status {dec_status} for {nar_url}"));
+            Some("gzip") | Some("gz") => {
+                Box::new(async_compression::tokio::bufread::GzipDecoder::new(body_reader))
             }
-            ingest_res?
-        } else {
-            let ingest_res = ingest_nar_and_hash(
-                services.blob_engine.clone(),
-                &services.directory_service,
-                &mut curl_stdout,
-                &ca,
-            )
-            .await
-            .map_err(|e| format!("NAR ingestion failed for {nar_url}: {e}"));
-            let curl_status = curl_child
-                .wait()
-                .await
-                .map_err(|e| format!("curl wait failed: {e}"))?;
-            if !curl_status.success() {
-                return Err(format!("curl failed with status {curl_status} for {nar_url}"));
+            Some("xz") => {
+                Box::new(async_compression::tokio::bufread::XzDecoder::new(body_reader))
             }
-            ingest_res?
+            Some("zstd") => {
+                let mut decoder =
+                    async_compression::tokio::bufread::ZstdDecoder::new(body_reader);
+                decoder.multiple_members(true);
+                Box::new(decoder)
+            }
+            Some(other) => {
+                return Err(format!(
+                    "unsupported NAR compression '{other}' for {nar_url}"
+                ));
+            }
         };
+
+        let (root_node, actual_sha256, actual_size) = ingest_nar_and_hash(
+            services.blob_engine.clone(),
+            &services.directory_service,
+            &mut reader,
+            &narinfo.ca,
+        )
+        .await
+        .map_err(|e| format!("NAR ingestion failed for {nar_url}: {e}"))?;
 
         if actual_size != narinfo.nar_size || actual_sha256 != narinfo.nar_hash {
             return Err(format!(
@@ -409,20 +271,19 @@ fn substitute_recursive<'a>(
             ));
         }
 
-        let deriver = narinfo
-            .deriver
-            .as_deref()
-            .and_then(|d| StorePath::from_absolute_path(d.as_bytes()).ok());
-
         let info = PathInfo {
-            store_path: sp.clone(),
+            store_path: narinfo.store_path.to_owned(),
             node: root_node,
-            references,
+            references: ref_paths,
             nar_size: actual_size,
             nar_sha256: actual_sha256,
-            signatures: Vec::new(),
-            deriver,
-            ca,
+            signatures: narinfo
+                .signatures
+                .into_iter()
+                .map(|s| Signature::<String>::new(s.name().to_string(), s.bytes().to_owned()))
+                .collect(),
+            deriver: narinfo.deriver.as_ref().map(|d| d.to_owned()),
+            ca: narinfo.ca,
         };
         services
             .path_info_service

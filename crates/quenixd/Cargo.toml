@@ -10,6 +10,7 @@ name = "quenixd"
 path = "src/main.rs"
 
 [dependencies]
+async-compression = { version = "0.4.42", features = ["tokio", "bzip2", "gzip", "xz", "zstd"] }
 bytes.workspace = true
 clap.workspace = true
 data-encoding.workspace = true
@@ -20,6 +21,7 @@ prost.workspace = true
 prost-types.workspace = true
 quenix-proto = { path = "../quenix-proto" }
 nix-compat.workspace = true
+reqwest = { version = "0.13.1", features = ["stream"] }
 snix-castore.workspace = true
 snix-store.workspace = true
 snix-build.workspace = true
@@ -31,6 +33,7 @@ sha1.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
+tokio-util = { version = "0.7.11", features = ["io"] }
 tonic.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

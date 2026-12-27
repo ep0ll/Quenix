@@ -3169,6 +3169,7 @@ dependencies = [
 name = "quenixd"
 version = "0.1.0"
 dependencies = [
+ "async-compression",
  "bytes",
  "clap",
  "data-encoding",
@@ -3182,6 +3183,7 @@ dependencies = [
  "quenix-eval-client",
  "quenix-proto",
  "regex",
+ "reqwest",
  "serde",
  "serde_json",
  "sha1",
@@ -3192,6 +3194,7 @@ dependencies = [
  "snix-store",
  "tokio",
  "tokio-stream",
+ "tokio-util",
  "tonic",
  "tower 0.4.13",
  "tracing",

@@ -580,7 +580,11 @@ impl SessionGuard {
                 summary.push_str(&format!(", {failed_count} failed"));
             }
             summary.push_str(&format!(") in {elapsed:.2}s"));
-            eprintln!("{summary}");
+            if let Some(ref mp) = multi {
+                let _ = mp.println(&summary);
+            } else {
+                eprintln!("{summary}");
+            }
         }
         Ok((completed, materialized_paths))
     }
