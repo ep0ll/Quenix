@@ -4,6 +4,7 @@ resolver = "3"
 members = [
     "crates/quenix-proto",
     "crates/quenix-eval-client",
+    "crates/quenix-flake",
     "crates/quenix-eval",
     "crates/quenixd",
 ]

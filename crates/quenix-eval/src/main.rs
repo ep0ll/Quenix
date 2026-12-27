@@ -10,6 +10,10 @@ use clap::{Parser, Subcommand};
 use hyper_util::rt::TokioIo;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use quenix_eval_client::{EvalIO, GrpcEvalIO, SessionContext, evaluate_nix_with_source};
+use quenix_flake::{
+    Installable, OutputKind, ParsedFlakeRef, build_flake_eval_expr, local_metadata_json,
+    read_local_flake,
+};
 use quenix_proto::common::v1::{OperationStage, StorePathInfo};
 use quenix_proto::control::v1::control_client::ControlClient;
 use quenix_proto::control::v1::{
@@ -170,8 +174,10 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Evaluate and realize store paths or derivations via `quenixd`.
+    /// Evaluate and realize store paths, derivations, or flake installables via `quenixd`.
     Build {
+        /// Optional flake installable (e.g. `.#hello`, `github:owner/repo#pkg`).
+        installable: Option<String>,
         #[arg(long, short = 'e', conflicts_with = "file")]
         expr: Option<String>,
         #[arg(long, short = 'f')]
@@ -196,8 +202,10 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Evaluate, realize, and spawn a shell with packages' `bin/` on `PATH`.
+    /// Evaluate, realize, and spawn a shell with packages or a flake devShell on `PATH`.
     Shell {
+        /// Optional flake installable (e.g. `.`, `.#dev`, `github:owner/repo#devShells...`).
+        installable: Option<String>,
         #[arg(long = "package", short = 'p', num_args = 1..)]
         packages: Vec<String>,
         #[arg(long, env = "NIXPKGS")]
@@ -214,8 +222,10 @@ enum Commands {
         #[arg(long)]
         keep_going: bool,
     },
-    /// Evaluate, realize, and run a package executable.
+    /// Evaluate, realize, and run a package or flake app executable.
     Run {
+        /// Optional flake installable (e.g. `.#default`, `github:owner/repo#app`).
+        installable: Option<String>,
         #[arg(long = "package", short = 'p')]
         package: Option<String>,
         #[arg(long, env = "NIXPKGS")]
@@ -230,8 +240,10 @@ enum Commands {
         #[arg(last = true)]
         args: Vec<String>,
     },
-    /// Evaluate, realize, and install one or more packages into a profile.
+    /// Evaluate, realize, and install one or more packages or a flake output into a profile.
     Install {
+        /// Optional flake installable (e.g. `.#hello`, `github:owner/repo#pkg`).
+        installable: Option<String>,
         #[arg(long = "package", short = 'p', num_args = 1..)]
         packages: Vec<String>,
         #[arg(long, env = "NIXPKGS")]
@@ -247,6 +259,11 @@ enum Commands {
         #[arg(long)]
         keep_going: bool,
     },
+    /// Inspect, evaluate, lock, and check Nix flakes.
+    Flake {
+        #[command(subcommand)]
+        action: FlakeAction,
+    },
     /// Manage Quenix profiles (list, remove, rollback, history).
     Profile {
         #[command(subcommand)]
@@ -261,6 +278,48 @@ enum Commands {
     Derivation {
         #[command(subcommand)]
         action: DerivationAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum FlakeAction {
+    /// Show metadata and locked input graph for a flake.
+    Metadata {
+        /// Flake reference (defaults to `.`).
+        installable: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the outputs exposed by a flake.
+    Show {
+        /// Flake reference (defaults to `.`).
+        installable: Option<String>,
+        #[arg(long)]
+        system: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Evaluate a flake output attribute (e.g. `.#packages.aarch64-darwin.default.name`).
+    Eval {
+        installable: String,
+        #[arg(long)]
+        system: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate and display a flake's `flake.lock` JSON.
+    Lock {
+        /// Flake reference (defaults to `.`).
+        installable: Option<String>,
+    },
+    /// Evaluate and realize `checks.<system>.*` for a flake.
+    Check {
+        /// Flake reference (defaults to `.`).
+        installable: Option<String>,
+        #[arg(long)]
+        system: Option<String>,
+        #[arg(long)]
+        keep_going: bool,
     },
 }
 
@@ -851,6 +910,34 @@ fn ensure_allowed_root(roots: &mut Vec<String>, path: &Path) {
     }
 }
 
+fn ensure_flake_allowed_root(roots: &mut Vec<String>, flake_ref: &ParsedFlakeRef) {
+    if let Some(root) = flake_ref.local_root() {
+        ensure_allowed_root(roots, &root);
+    }
+}
+
+async fn eval_flake_installable(
+    sess: &SessionGuard,
+    inst: &Installable,
+    kind: OutputKind,
+    system: &str,
+    show_warnings: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let local_src = if inst.flake_ref.local_root().is_some() {
+        Some(read_local_flake(&sess.eval_io, &inst.flake_ref)?)
+    } else {
+        None
+    };
+    let code = build_flake_eval_expr(
+        &inst.flake_ref,
+        local_src.as_ref(),
+        kind,
+        system,
+        &inst.attr_path,
+    )?;
+    sess.eval(code, None, show_warnings).await
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -960,6 +1047,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             sess.close().await;
         }
         Some(Commands::Build {
+            installable,
             expr,
             file,
             store_paths,
@@ -973,8 +1061,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ref np) = nixpkgs {
                 ensure_allowed_root(&mut allowed_roots, np);
             }
+            let parsed_inst = installable
+                .as_deref()
+                .map(Installable::parse)
+                .transpose()?;
+            if let Some(ref inst) = parsed_inst {
+                ensure_flake_allowed_root(&mut allowed_roots, &inst.flake_ref);
+            }
             let mut sess = SessionGuard::open(daemon_addr, cli.pure, allowed_roots).await?;
-            let specs = if !store_paths.is_empty() {
+            let specs = if let Some(ref inst) = parsed_inst {
+                let sys = system.unwrap_or_else(default_system);
+                let rendered = eval_flake_installable(
+                    &sess,
+                    inst,
+                    OutputKind::Package,
+                    &sys,
+                    cli.show_warnings,
+                )
+                .await?;
+                parse_eval_to_packages(&rendered)?
+            } else if !store_paths.is_empty() {
                 store_paths
                     .into_iter()
                     .map(|p| PackageSpec {
@@ -1021,6 +1127,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             sess.close().await;
         }
         Some(Commands::Shell {
+            installable,
             packages,
             nixpkgs,
             system,
@@ -1032,8 +1139,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ref np) = nixpkgs {
                 ensure_allowed_root(&mut allowed_roots, np);
             }
+            let parsed_inst = installable
+                .as_deref()
+                .map(Installable::parse)
+                .transpose()?;
+            if let Some(ref inst) = parsed_inst {
+                ensure_flake_allowed_root(&mut allowed_roots, &inst.flake_ref);
+            }
             let mut sess = SessionGuard::open(daemon_addr, cli.pure, allowed_roots).await?;
-            let specs = if !packages.is_empty() {
+            let specs = if let Some(ref inst) = parsed_inst {
+                let sys = system.unwrap_or_else(default_system);
+                let kind = match inst.attr_path.first().map(|s| s.as_str()) {
+                    Some("packages") | Some("legacyPackages") => OutputKind::Package,
+                    _ => OutputKind::DevShell,
+                };
+                let rendered =
+                    eval_flake_installable(&sess, inst, kind, &sys, cli.show_warnings).await?;
+                parse_eval_to_packages(&rendered)?
+            } else if !packages.is_empty() {
                 let np = nixpkgs.ok_or("--nixpkgs (or NIXPKGS env) is required with --package")?;
                 let sys = system.unwrap_or_else(default_system);
                 let code = build_packages_expr(&np, &sys, &packages);
@@ -1063,6 +1186,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(code);
         }
         Some(Commands::Run {
+            installable,
             package,
             nixpkgs,
             system,
@@ -1073,8 +1197,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ref np) = nixpkgs {
                 ensure_allowed_root(&mut allowed_roots, np);
             }
+            let parsed_inst = installable
+                .as_deref()
+                .map(Installable::parse)
+                .transpose()?;
+            if let Some(ref inst) = parsed_inst {
+                ensure_flake_allowed_root(&mut allowed_roots, &inst.flake_ref);
+            }
             let mut sess = SessionGuard::open(daemon_addr, cli.pure, allowed_roots).await?;
-            let specs = if let Some(pkg) = package {
+            let specs = if let Some(ref inst) = parsed_inst {
+                let sys = system.unwrap_or_else(default_system);
+                let rendered = eval_flake_installable(
+                    &sess,
+                    inst,
+                    OutputKind::App,
+                    &sys,
+                    cli.show_warnings,
+                )
+                .await?;
+                parse_eval_to_packages(&rendered)?
+            } else if let Some(pkg) = package {
                 let np = nixpkgs.ok_or("--nixpkgs (or NIXPKGS env) is required with --package")?;
                 let sys = system.unwrap_or_else(default_system);
                 let code = build_packages_expr(&np, &sys, &[pkg]);
@@ -1096,6 +1238,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(code);
         }
         Some(Commands::Install {
+            installable,
             packages,
             nixpkgs,
             system,
@@ -1107,8 +1250,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ref np) = nixpkgs {
                 ensure_allowed_root(&mut allowed_roots, np);
             }
+            let parsed_inst = installable
+                .as_deref()
+                .map(Installable::parse)
+                .transpose()?;
+            if let Some(ref inst) = parsed_inst {
+                ensure_flake_allowed_root(&mut allowed_roots, &inst.flake_ref);
+            }
             let mut sess = SessionGuard::open(daemon_addr, cli.pure, allowed_roots).await?;
-            let specs = if !packages.is_empty() {
+            let specs = if let Some(ref inst) = parsed_inst {
+                let sys = system.unwrap_or_else(default_system);
+                let rendered = eval_flake_installable(
+                    &sess,
+                    inst,
+                    OutputKind::Package,
+                    &sys,
+                    cli.show_warnings,
+                )
+                .await?;
+                parse_eval_to_packages(&rendered)?
+            } else if !packages.is_empty() {
                 let np = nixpkgs.ok_or("--nixpkgs (or NIXPKGS env) is required with --package")?;
                 let sys = system.unwrap_or_else(default_system);
                 let code = build_packages_expr(&np, &sys, &packages);
@@ -1137,6 +1298,170 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             sess.close().await;
         }
+        Some(Commands::Flake { action }) => match action {
+            FlakeAction::Metadata { installable, json } => {
+                let raw = installable.unwrap_or_else(|| ".".to_string());
+                let inst = Installable::parse(&raw)?;
+                ensure_flake_allowed_root(&mut allowed_roots, &inst.flake_ref);
+                let sess = SessionGuard::open(daemon_addr, cli.pure, allowed_roots).await?;
+                if inst.flake_ref.local_root().is_some() {
+                    let src = read_local_flake(&sess.eval_io, &inst.flake_ref)?;
+                    let meta = local_metadata_json(&src);
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&meta)?);
+                    } else {
+                        println!(
+                            "flake: {}",
+                            meta["root"].as_str().unwrap_or(&raw)
+                        );
+                        if let Some(dir) = meta["dir"].as_str() {
+                            println!("dir: {dir}");
+                        }
+                        if let Some(lock) = meta.get("lock").and_then(|v| v.as_object()) {
+                            println!(
+                                "lock: version {} ({} node(s))",
+                                lock["version"], lock["nodeCount"]
+                            );
+                            if let Some(inputs) = lock.get("inputs").and_then(|v| v.as_object()) {
+                                for (k, v) in inputs {
+                                    let kind = v["locked"]["type"].as_str().unwrap_or("unknown");
+                                    let rev = v["locked"]["rev"]
+                                        .as_str()
+                                        .map(|r| &r[..r.len().min(7)])
+                                        .unwrap_or("-");
+                                    println!("  input {k}: {kind} ({rev})");
+                                }
+                            }
+                        } else {
+                            println!("lock: none");
+                        }
+                    }
+                } else {
+                    let rendered = eval_flake_installable(
+                        &sess,
+                        &inst,
+                        OutputKind::Show,
+                        &default_system(),
+                        cli.show_warnings,
+                    )
+                    .await?;
+                    println!("{rendered}");
+                }
+                sess.close().await;
+            }
+            FlakeAction::Show {
+                installable,
+                system,
+                json,
+            } => {
+                let raw = installable.unwrap_or_else(|| ".".to_string());
+                let inst = Installable::parse(&raw)?;
+                ensure_flake_allowed_root(&mut allowed_roots, &inst.flake_ref);
+                let sess = SessionGuard::open(daemon_addr, cli.pure, allowed_roots).await?;
+                let sys = system.unwrap_or_else(default_system);
+                let rendered = eval_flake_installable(
+                    &sess,
+                    &inst,
+                    OutputKind::Show,
+                    &sys,
+                    cli.show_warnings,
+                )
+                .await?;
+                let trimmed = rendered.trim();
+                let unwrapped = if trimmed.starts_with('"') && trimmed.ends_with('"') {
+                    serde_json::from_str::<String>(trimmed).unwrap_or_else(|_| trimmed.to_string())
+                } else {
+                    trimmed.to_string()
+                };
+                if json {
+                    let val: serde_json::Value = serde_json::from_str(&unwrapped)
+                        .unwrap_or(serde_json::Value::String(unwrapped));
+                    println!("{}", serde_json::to_string_pretty(&val)?);
+                } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(&unwrapped) {
+                    if let Some(desc) = val.get("description").and_then(|v| v.as_str()) {
+                        println!("description: {desc}");
+                    }
+                    println!("{}", serde_json::to_string_pretty(&val["outputs"])?);
+                } else {
+                    println!("{unwrapped}");
+                }
+                sess.close().await;
+            }
+            FlakeAction::Eval {
+                installable,
+                system,
+                json,
+            } => {
+                let inst = Installable::parse(&installable)?;
+                ensure_flake_allowed_root(&mut allowed_roots, &inst.flake_ref);
+                let sess = SessionGuard::open(daemon_addr, cli.pure, allowed_roots).await?;
+                let sys = system.unwrap_or_else(default_system);
+                let rendered = eval_flake_installable(
+                    &sess,
+                    &inst,
+                    OutputKind::Eval,
+                    &sys,
+                    cli.show_warnings,
+                )
+                .await?;
+                if json {
+                    let val: serde_json::Value = serde_json::from_str(&rendered)
+                        .unwrap_or(serde_json::Value::String(rendered));
+                    println!("{}", serde_json::to_string_pretty(&val)?);
+                } else {
+                    println!("{rendered}");
+                }
+                sess.close().await;
+            }
+            FlakeAction::Lock { installable } => {
+                let raw = installable.unwrap_or_else(|| ".".to_string());
+                let inst = Installable::parse(&raw)?;
+                ensure_flake_allowed_root(&mut allowed_roots, &inst.flake_ref);
+                let sess = SessionGuard::open(daemon_addr, cli.pure, allowed_roots).await?;
+                let src = read_local_flake(&sess.eval_io, &inst.flake_ref)?;
+                match src.lock {
+                    Some(lock) => println!("{}", lock.to_pretty_json()?),
+                    None => {
+                        return Err(
+                            "no flake.lock found; generate or fetch a lockfile first".into(),
+                        );
+                    }
+                }
+                sess.close().await;
+            }
+            FlakeAction::Check {
+                installable,
+                system,
+                keep_going,
+            } => {
+                let raw = installable.unwrap_or_else(|| ".".to_string());
+                let inst = Installable::parse(&raw)?;
+                ensure_flake_allowed_root(&mut allowed_roots, &inst.flake_ref);
+                let mut sess = SessionGuard::open(daemon_addr, cli.pure, allowed_roots).await?;
+                let sys = system.unwrap_or_else(default_system);
+                let rendered = eval_flake_installable(
+                    &sess,
+                    &inst,
+                    OutputKind::Check,
+                    &sys,
+                    cli.show_warnings,
+                )
+                .await?;
+                let specs = parse_eval_to_packages(&rendered)?;
+                if specs.is_empty() {
+                    println!("no checks defined for {sys}");
+                } else {
+                    let paths: Vec<String> = specs.iter().map(|s| s.out_path.clone()).collect();
+                    let (completed, _) = sess.realize(paths, keep_going).await?;
+                    println!(
+                        "passed {}/{} check(s) for {sys}",
+                        completed.len(),
+                        specs.len()
+                    );
+                }
+                sess.close().await;
+            }
+        },
         Some(Commands::Profile { action }) => match action {
             ProfileAction::List { profile, json } => {
                 let profile = profile.unwrap_or_else(default_profile_path);
