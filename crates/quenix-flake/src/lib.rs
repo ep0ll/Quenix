@@ -18,7 +18,8 @@ pub use eval::{
 };
 pub use lock::{InputRef, LockFile, LockNode, LockedSpec, OriginalSpec, locked_spec_to_nix_expr};
 pub use ref_parser::{
-    Installable, ParsedFlakeKind, ParsedFlakeRef, looks_like_installable, parse_attr_path,
+    Installable, ParsedFlakeKind, ParsedFlakeRef, looks_like_installable, nix_quote,
+    parse_attr_path,
 };
 pub use schema::{OutputKind, attr_has_expr, attr_path_expr, build_output_selector_expr};
 

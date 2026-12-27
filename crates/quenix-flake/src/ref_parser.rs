@@ -513,7 +513,7 @@ fn extract_dir_param(raw: &str) -> Option<String> {
         .map(|(_, v)| v.to_string())
 }
 
-pub(crate) fn nix_quote(s: &str) -> String {
+pub fn nix_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
