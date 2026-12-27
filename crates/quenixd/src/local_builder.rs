@@ -109,12 +109,69 @@ async fn run_local_build(
         });
     };
 
-    std::fs::create_dir_all(&build_root)?;
-    std::fs::create_dir_all(&store_dir)?;
-
     let build_id = Uuid::new_v4();
-    let scratch_dir = build_root.join(build_id.to_string());
-    std::fs::create_dir_all(&scratch_dir)?;
+    let effective_build_root = if let Err(e) = std::fs::create_dir_all(&build_root) {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            let fallback = user_scoped_build_root();
+            warn!(
+                build_root = %build_root.display(),
+                fallback = %fallback.display(),
+                error = %e,
+                "build_root is not writable; falling back to user-scoped directory"
+            );
+            std::fs::create_dir_all(&fallback).map_err(|fe| BuildFailure::Other {
+                message: format!(
+                    "failed to create fallback build_root '{}': {fe}",
+                    fallback.display()
+                ),
+            })?;
+            fallback
+        } else {
+            return Err(BuildFailure::Other {
+                message: format!("failed to create build_root '{}': {e}", build_root.display()),
+            });
+        }
+    } else {
+        build_root.clone()
+    };
+    if !store_dir.exists() {
+        std::fs::create_dir_all(&store_dir).map_err(|e| BuildFailure::Other {
+            message: format!("failed to create store_dir '{}': {e}", store_dir.display()),
+        })?;
+    }
+
+    let mut scratch_dir = effective_build_root.join(build_id.to_string());
+    if let Err(e) = std::fs::create_dir_all(&scratch_dir) {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            let fallback_root = user_scoped_build_root();
+            warn!(
+                build_root = %effective_build_root.display(),
+                fallback = %fallback_root.display(),
+                error = %e,
+                "cannot write inside build_root (likely owned by another user); falling back to user-scoped directory"
+            );
+            std::fs::create_dir_all(&fallback_root).map_err(|fe| BuildFailure::Other {
+                message: format!(
+                    "failed to create fallback build_root '{}': {fe}",
+                    fallback_root.display()
+                ),
+            })?;
+            scratch_dir = fallback_root.join(build_id.to_string());
+            std::fs::create_dir_all(&scratch_dir).map_err(|fe| BuildFailure::Other {
+                message: format!(
+                    "failed to create scratch_dir '{}': {fe}",
+                    scratch_dir.display()
+                ),
+            })?;
+        } else {
+            return Err(BuildFailure::Other {
+                message: format!(
+                    "failed to create scratch_dir '{}': {e}",
+                    scratch_dir.display()
+                ),
+            });
+        }
+    }
     let _cleanup = CleanupDir(scratch_dir.clone());
 
     let working_dir_rel = request.working_dir.trim_matches('/');
@@ -123,16 +180,27 @@ async fn run_local_build(
     } else {
         scratch_dir.join(working_dir_rel)
     };
-    std::fs::create_dir_all(&work_dir)?;
+    std::fs::create_dir_all(&work_dir).map_err(|e| BuildFailure::Other {
+        message: format!("failed to create work_dir '{}': {e}", work_dir.display()),
+    })?;
 
     // Write additional files (e.g. passAsFile / structuredAttrs) into scratch_dir.
     for af in &request.additional_files {
         let rel = af.path.strip_prefix("/").unwrap_or(&af.path);
         let dest = scratch_dir.join(rel);
         if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)?;
+            std::fs::create_dir_all(parent).map_err(|e| BuildFailure::Other {
+                message: format!(
+                    "failed to create parent dir '{}' for additional file: {e}",
+                    parent.display()
+                ),
+            })?;
         }
-        tokio::fs::write(&dest, &af.contents).await?;
+        tokio::fs::write(&dest, &af.contents)
+            .await
+            .map_err(|e| BuildFailure::Other {
+                message: format!("failed to write additional file '{}': {e}", dest.display()),
+            })?;
     }
 
     let inputs_dir_clean = request.inputs_dir.trim_matches('/');
@@ -377,6 +445,23 @@ async fn run_local_build(
     }
 
     Ok(())
+}
+
+fn user_scoped_build_root() -> PathBuf {
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_else(|_| "user".to_string());
+    let sanitized: String = user
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    std::env::temp_dir().join(format!("quenix-builds-{sanitized}"))
 }
 
 fn resolve_output_path(store_dir: &Path, inputs_dir: &str, out_path: &str) -> PathBuf {

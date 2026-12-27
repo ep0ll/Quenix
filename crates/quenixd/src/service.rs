@@ -1944,35 +1944,47 @@ impl EvalBridge for QuenixService {
                             }
                         }
 
-                        let was_cached = scheduler
+                        let mut was_cached = scheduler
                             .path_info_service
                             .has(*sp.digest())
                             .await
                             .unwrap_or(false);
 
-                        let realize_res = match scheduler.realize_store_path(&sp.as_ref()).await {
-                            Ok(Some(info)) => Ok(Some(info)),
-                            Ok(None) => {
-                                crate::substituter::substitute_or_adopt(
-                                    services,
-                                    &svc.store_dir,
-                                    &sp,
-                                )
-                                .await
+                        // Check existing `/nix/store` paths and configured binary caches BEFORE
+                        // triggering local derivation builds.
+                        let realize_res = if was_cached {
+                            match scheduler.realize_store_path(&sp.as_ref()).await {
+                                Ok(opt) => Ok(opt),
+                                Err(e) => Err(e.to_string()),
                             }
-                            Err(build_err) => {
-                                match crate::substituter::substitute_or_adopt(
-                                    services,
-                                    &svc.store_dir,
-                                    &sp,
-                                )
-                                .await
-                                {
-                                    Ok(Some(info)) => Ok(Some(info)),
-                                    Ok(None) => Err(build_err.to_string()),
-                                    Err(sub_err) => {
-                                        Err(format!("{build_err}; substituter: {sub_err}"))
-                                    }
+                        } else {
+                            match crate::substituter::substitute_or_adopt(
+                                services,
+                                &svc.store_dir,
+                                &sp,
+                            )
+                            .await
+                            {
+                                Ok(Some(info)) => {
+                                    was_cached = true;
+                                    Ok(Some(info))
+                                }
+                                Ok(None) => scheduler
+                                    .realize_store_path(&sp.as_ref())
+                                    .await
+                                    .map_err(|e| e.to_string()),
+                                Err(sub_err) => {
+                                    tracing::warn!(
+                                        store_path = %store_path_str,
+                                        error = %sub_err,
+                                        "substituter failed; falling back to local build"
+                                    );
+                                    scheduler
+                                        .realize_store_path(&sp.as_ref())
+                                        .await
+                                        .map_err(|build_err| {
+                                            format!("{build_err}; substituter: {sub_err}")
+                                        })
                                 }
                             }
                         };

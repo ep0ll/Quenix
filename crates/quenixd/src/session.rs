@@ -108,6 +108,7 @@ pub struct SessionManager {
     sessions: Arc<RwLock<HashMap<String, Arc<RwLock<EvalSession>>>>>,
     temp_roots: Arc<RwLock<HashSet<String>>>,
     indirect_roots: Arc<RwLock<HashMap<String, PathBuf>>>,
+    sub_state: crate::substituter::SubstituterState,
     services: DaemonServices,
 }
 
@@ -117,6 +118,7 @@ impl SessionManager {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             temp_roots: Arc::new(RwLock::new(HashSet::new())),
             indirect_roots: Arc::new(RwLock::new(HashMap::new())),
+            sub_state: crate::substituter::SubstituterState::new(),
             services,
         }
     }
@@ -165,10 +167,24 @@ impl SessionManager {
             logs_tx: logs_tx.clone(),
         });
 
+        let scheduler_path_info_service: Arc<dyn PathInfoService> =
+            if self.services.substituters.is_empty() {
+                self.services.path_info_service.clone()
+            } else {
+                Arc::new(crate::substituter::SubstitutingPathInfoService::new(
+                    self.services.path_info_service.clone(),
+                    self.services.blob_engine.clone(),
+                    self.services.directory_service.clone(),
+                    self.services.substituters.clone(),
+                    self.sub_state.clone(),
+                    logs_tx.clone(),
+                ))
+            };
+
         let scheduler = Arc::new(BuildScheduler::new(
             self.services.blob_engine.clone(),
             self.services.directory_service.clone(),
-            self.services.path_info_service.clone(),
+            scheduler_path_info_service,
             self.services.nar_calculation_service.clone(),
             logging_build_service,
             mirror_urls,

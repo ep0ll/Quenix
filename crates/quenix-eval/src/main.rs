@@ -613,10 +613,23 @@ impl SessionGuard {
                 }
                 Some(realize_update::Kind::Log(log)) => {
                     let text = String::from_utf8_lossy(&log.data);
-                    if let Some(ref mp) = multi {
-                        let _ = mp.println(text.trim_end());
+                    let prefix = if log.store_path.is_empty() {
+                        String::new()
                     } else {
+                        format!("[{}] ", derive_pkg_name(&log.store_path))
+                    };
+                    if let Some(ref mp) = multi {
+                        for line in text.lines() {
+                            if !line.trim().is_empty() {
+                                let _ = mp.println(format!("{prefix}{line}"));
+                            }
+                        }
+                    } else if prefix.is_empty() {
                         eprint!("{text}");
+                    } else {
+                        for line in text.lines() {
+                            eprintln!("{prefix}{line}");
+                        }
                     }
                 }
                 Some(realize_update::Kind::Completed(info)) => {
