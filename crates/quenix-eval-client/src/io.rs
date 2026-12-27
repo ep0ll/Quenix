@@ -2,10 +2,10 @@
 //!
 //! Zero direct host filesystem, environment variable, or wall-clock calls occur here.
 //! Session metadata (`store_dir`, `current_time_unix`, `current_dir`, `nix_path`,
-//! `home_dir`, `capabilities`) is cached from `CreateSessionResponse` to eliminate
-//! round-trips on the evaluator hot path and seal all 9 hidden leaks audited in
-//! `architecture/05-hidden-leaks-audit.md`.
+//! `home_dir`, `capabilities`) is cached from `CreateSessionResponse` and read results
+//! are cached per session to eliminate redundant gRPC round-trips during `nixpkgs` evaluation.
 
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Cursor};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use quenix_proto::caps;
 use quenix_proto::common::v1::{ApiCap, FileType as ProtoFileType, HashAlgo, HashDigest};
 use quenix_proto::eval::v1::eval_bridge_client::EvalBridgeClient;
@@ -28,6 +28,16 @@ use tonic::transport::Channel;
 const COREPKGS_DIR: &str = "/__corepkgs__";
 const COREPKGS_FETCHURL: &str = "/__corepkgs__/fetchurl.nix";
 const COREPKGS_FETCHURL_SRC: &[u8] = include_bytes!("../../../deps/snix/snix/glue/src/fetchurl.nix");
+const MAX_CACHED_FILE_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Default)]
+struct IoCache {
+    path_exists: HashMap<PathBuf, bool>,
+    file_type: HashMap<PathBuf, Option<ProtoFileType>>,
+    read_dir: HashMap<PathBuf, Vec<(Bytes, ProtoFileType)>>,
+    canonicalize: HashMap<PathBuf, PathBuf>,
+    files: HashMap<PathBuf, Bytes>,
+}
 
 /// Cached session state returned upfront by `EvalBridge.CreateSession`.
 #[derive(Debug, Clone)]
@@ -68,12 +78,13 @@ impl SessionContext {
     }
 }
 
-/// Pure gRPC-backed implementation of [`snix_eval::EvalIO`].
+/// Pure gRPC-backed implementation of [`snix_eval::EvalIO`] with per-session read caching.
 #[derive(Clone)]
 pub struct GrpcEvalIO {
     client: Arc<Mutex<EvalBridgeClient<Channel>>>,
     rt: Handle,
     session: Arc<SessionContext>,
+    cache: Arc<RwLock<IoCache>>,
 }
 
 impl GrpcEvalIO {
@@ -86,6 +97,7 @@ impl GrpcEvalIO {
             client: Arc::new(Mutex::new(client)),
             rt,
             session: Arc::new(session),
+            cache: Arc::new(RwLock::new(IoCache::default())),
         }
     }
 
@@ -134,6 +146,9 @@ impl GrpcEvalIO {
         if path.starts_with(COREPKGS_DIR) {
             return Ok(path.to_path_buf());
         }
+        if let Some(cached) = self.cache.read().canonicalize.get(path) {
+            return Ok(cached.clone());
+        }
 
         let mut client = self.client_handle();
         let req = PathRequest {
@@ -149,9 +164,12 @@ impl GrpcEvalIO {
             .map_err(status_to_io_error)?
             .into_inner();
 
-        Ok(PathBuf::from(OsString::from_vec(
-            resp.canonical_path.to_vec(),
-        )))
+        let canon = PathBuf::from(OsString::from_vec(resp.canonical_path.to_vec()));
+        self.cache
+            .write()
+            .canonicalize
+            .insert(path.to_path_buf(), canon.clone());
+        Ok(canon)
     }
 
     /// Hash a file server-side via `EvalBridge.HashFile` when `eval.hash_file` is enabled.
@@ -187,6 +205,9 @@ impl EvalIO for GrpcEvalIO {
         if path.starts_with(COREPKGS_DIR) {
             return Ok(true);
         }
+        if let Some(&exists) = self.cache.read().path_exists.get(path) {
+            return Ok(exists);
+        }
 
         let mut client = self.client_handle();
         let req = PathRequest {
@@ -196,16 +217,24 @@ impl EvalIO for GrpcEvalIO {
             handle: String::new(),
         };
 
-        match self.rt.block_on(client.path_exists(req)) {
-            Ok(resp) => Ok(resp.into_inner().exists),
-            Err(status) if status.code() == tonic::Code::NotFound => Ok(false),
-            Err(status) => Err(status_to_io_error(status)),
-        }
+        let exists = match self.rt.block_on(client.path_exists(req)) {
+            Ok(resp) => resp.into_inner().exists,
+            Err(status) if status.code() == tonic::Code::NotFound => false,
+            Err(status) => return Err(status_to_io_error(status)),
+        };
+        self.cache
+            .write()
+            .path_exists
+            .insert(path.to_path_buf(), exists);
+        Ok(exists)
     }
 
     fn open(&self, path: &Path) -> io::Result<Box<dyn io::Read>> {
         if path == Path::new(COREPKGS_FETCHURL) {
             return Ok(Box::new(Cursor::new(COREPKGS_FETCHURL_SRC)));
+        }
+        if let Some(cached) = self.cache.read().files.get(path) {
+            return Ok(Box::new(Cursor::new(cached.clone())));
         }
 
         let mut client = self.client_handle();
@@ -218,21 +247,41 @@ impl EvalIO for GrpcEvalIO {
             handle: String::new(),
         };
 
-        let bytes = self.rt.block_on(async move {
-            let mut stream = client.open_file(req).await?.into_inner();
-            let mut buf = Vec::new();
-            while let Some(chunk) = stream.message().await? {
-                buf.extend_from_slice(&chunk.data);
-            }
-            Ok::<_, tonic::Status>(buf)
-        }).map_err(status_to_io_error)?;
+        let bytes = self
+            .rt
+            .block_on(async move {
+                let mut stream = client.open_file(req).await?.into_inner();
+                let mut buf = Vec::new();
+                while let Some(chunk) = stream.message().await? {
+                    buf.extend_from_slice(&chunk.data);
+                }
+                Ok::<_, tonic::Status>(buf)
+            })
+            .map_err(status_to_io_error)?;
 
-        Ok(Box::new(Cursor::new(bytes)))
+        let shared = Bytes::from(bytes);
+        {
+            let mut c = self.cache.write();
+            c.path_exists.insert(path.to_path_buf(), true);
+            if shared.len() <= MAX_CACHED_FILE_BYTES {
+                c.files.insert(path.to_path_buf(), shared.clone());
+            }
+        }
+        Ok(Box::new(Cursor::new(shared)))
     }
 
     fn file_type(&self, path: &Path) -> io::Result<FileType> {
         if path == Path::new(COREPKGS_FETCHURL) {
             return Ok(FileType::Regular);
+        }
+        if let Some(cached) = self.cache.read().file_type.get(path) {
+            return match cached {
+                Some(proto_ft) => Ok(proto_to_eval_file_type(*proto_ft)),
+                None => Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("path does not exist: {}", path.display()),
+                )),
+            };
         }
 
         let mut client = self.client_handle();
@@ -250,6 +299,9 @@ impl EvalIO for GrpcEvalIO {
             .into_inner();
 
         if !resp.exists {
+            let mut c = self.cache.write();
+            c.path_exists.insert(path.to_path_buf(), false);
+            c.file_type.insert(path.to_path_buf(), None);
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("path does not exist: {}", path.display()),
@@ -261,10 +313,20 @@ impl EvalIO for GrpcEvalIO {
             .map(|m| ProtoFileType::try_from(m.file_type).unwrap_or(ProtoFileType::Unknown))
             .unwrap_or(ProtoFileType::Unknown);
 
+        let mut c = self.cache.write();
+        c.path_exists.insert(path.to_path_buf(), true);
+        c.file_type.insert(path.to_path_buf(), Some(proto_ft));
         Ok(proto_to_eval_file_type(proto_ft))
     }
 
     fn read_dir(&self, path: &Path) -> io::Result<Vec<(Bytes, FileType)>> {
+        if let Some(cached) = self.cache.read().read_dir.get(path) {
+            return Ok(cached
+                .iter()
+                .map(|(name, proto_ft)| (name.clone(), proto_to_eval_file_type(*proto_ft)))
+                .collect());
+        }
+
         let mut client = self.client_handle();
         let req = PathRequest {
             session_id: self.session.session_id.clone(),
@@ -279,15 +341,25 @@ impl EvalIO for GrpcEvalIO {
             .map_err(status_to_io_error)?
             .into_inner();
 
-        Ok(resp
+        let cached_entries: Vec<(Bytes, ProtoFileType)> = resp
             .entries
             .into_iter()
             .map(|entry| {
                 let ft = ProtoFileType::try_from(entry.file_type)
                     .unwrap_or(ProtoFileType::Unknown);
-                (entry.name, proto_to_eval_file_type(ft))
+                (entry.name, ft)
             })
-            .collect())
+            .collect();
+
+        let out = cached_entries
+            .iter()
+            .map(|(name, proto_ft)| (name.clone(), proto_to_eval_file_type(*proto_ft)))
+            .collect();
+
+        let mut c = self.cache.write();
+        c.path_exists.insert(path.to_path_buf(), true);
+        c.read_dir.insert(path.to_path_buf(), cached_entries);
+        Ok(out)
     }
 
     fn import_path(&self, path: &Path) -> io::Result<PathBuf> {
@@ -314,7 +386,6 @@ impl EvalIO for GrpcEvalIO {
     }
 
     fn get_env(&self, key: &OsStr) -> Option<OsString> {
-        // Fast-path cached session values to avoid extra RPC round-trips.
         if key == OsStr::new("HOME") && self.session.home_dir.is_some() {
             return self.session.home_dir.clone();
         }

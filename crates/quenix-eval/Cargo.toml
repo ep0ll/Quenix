@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 hyper-util = "0.1.7"
+indicatif = "0.17"
 quenix-eval-client = { path = "../quenix-eval-client" }
 quenix-proto = { path = "../quenix-proto" }
 serde = { version = "1.0", features = ["derive"] }

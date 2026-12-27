@@ -1,12 +1,14 @@
 mod sandbox;
 
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use hyper_util::rt::TokioIo;
+use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use quenix_eval_client::{EvalIO, GrpcEvalIO, SessionContext, evaluate_nix_with_source};
 use quenix_proto::common::v1::{OperationStage, StorePathInfo};
 use quenix_proto::control::v1::control_client::ControlClient;
@@ -117,6 +119,10 @@ struct Cli {
     #[arg(long, global = true)]
     show_warnings: bool,
 
+    /// Disable interactive progress spinners and timers.
+    #[arg(long, global = true, env = "QUENIX_NO_PROGRESS")]
+    no_progress: bool,
+
     /// Realize evaluated store path(s) via `quenixd` (legacy flag).
     #[arg(long)]
     realize: bool,
@@ -174,7 +180,7 @@ enum Commands {
         #[arg(long = "store-path")]
         store_paths: Vec<String>,
         /// Package attribute names from `--nixpkgs`.
-        #[arg(long = "package", short = 'p')]
+        #[arg(long = "package", short = 'p', num_args = 1..)]
         packages: Vec<String>,
         /// Path to a local `nixpkgs` checkout.
         #[arg(long, env = "NIXPKGS")]
@@ -192,7 +198,7 @@ enum Commands {
     },
     /// Evaluate, realize, and spawn a shell with packages' `bin/` on `PATH`.
     Shell {
-        #[arg(long = "package", short = 'p')]
+        #[arg(long = "package", short = 'p', num_args = 1..)]
         packages: Vec<String>,
         #[arg(long, env = "NIXPKGS")]
         nixpkgs: Option<PathBuf>,
@@ -226,7 +232,7 @@ enum Commands {
     },
     /// Evaluate, realize, and install one or more packages into a profile.
     Install {
-        #[arg(long = "package", short = 'p')]
+        #[arg(long = "package", short = 'p', num_args = 1..)]
         packages: Vec<String>,
         #[arg(long, env = "NIXPKGS")]
         nixpkgs: Option<PathBuf>,
@@ -336,6 +342,12 @@ struct SessionGuard {
     eval_io: GrpcEvalIO,
 }
 
+static SHOW_PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn progress_enabled() -> bool {
+    SHOW_PROGRESS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 impl SessionGuard {
     async fn open(
         daemon_addr: &str,
@@ -386,6 +398,21 @@ impl SessionGuard {
         location: Option<PathBuf>,
         show_warnings: bool,
     ) -> Result<String, Box<dyn std::error::Error>> {
+        let show_progress = progress_enabled();
+        let start = Instant::now();
+        let spinner = if show_progress {
+            let pb = ProgressBar::new_spinner();
+            pb.set_style(
+                ProgressStyle::with_template("{spinner:.cyan} [{elapsed_precise}] {msg}")
+                    .unwrap_or_else(|_| ProgressStyle::default_spinner()),
+            );
+            pb.set_message("Evaluating Nix expression...");
+            pb.enable_steady_tick(Duration::from_millis(100));
+            Some(pb)
+        } else {
+            None
+        };
+
         let io_for_eval = self.eval_io.clone();
         let (rendered_value, errors, warnings) = tokio::task::spawn_blocking(move || {
             let (eval_result, source_map) = evaluate_nix_with_source(io_for_eval, code, location);
@@ -408,6 +435,11 @@ impl SessionGuard {
         })
         .await?;
 
+        if let Some(pb) = spinner {
+            pb.finish_and_clear();
+        }
+        let elapsed = start.elapsed();
+
         for warning in &warnings {
             eprint!("{warning}");
         }
@@ -417,6 +449,9 @@ impl SessionGuard {
             }
             return Err("evaluation failed".into());
         }
+        if show_progress {
+            eprintln!("✓ evaluated in {:.2}s", elapsed.as_secs_f64());
+        }
         Ok(rendered_value.unwrap_or_default())
     }
 
@@ -425,6 +460,18 @@ impl SessionGuard {
         store_paths: Vec<String>,
         keep_going: bool,
     ) -> Result<(Vec<StorePathInfo>, Vec<PathBuf>), Box<dyn std::error::Error>> {
+        let show_progress = progress_enabled();
+        let start = Instant::now();
+        let total_paths = store_paths.len();
+        let multi = if show_progress {
+            Some(MultiProgress::new())
+        } else {
+            None
+        };
+        let mut bars: BTreeMap<String, ProgressBar> = BTreeMap::new();
+        let style = ProgressStyle::with_template("{spinner:.cyan} [{elapsed_precise}] {msg}")
+            .unwrap_or_else(|_| ProgressStyle::default_spinner());
+
         let mut stream = self
             .eval_client
             .realize_store_paths(RealizeStorePathsRequest {
@@ -437,6 +484,10 @@ impl SessionGuard {
 
         let mut completed = Vec::new();
         let mut materialized_paths = Vec::new();
+        let mut cached_count = 0usize;
+        let mut realized_count = 0usize;
+        let mut failed_count = 0usize;
+
         while let Some(update) = stream.message().await? {
             match update.kind {
                 Some(realize_update::Kind::Event(ev)) => {
@@ -451,17 +502,85 @@ impl SessionGuard {
                     {
                         materialized_paths.push(PathBuf::from(mat));
                     }
-                    eprintln!("[{:?}] {} — {}", stage, ev.store_path, ev.message);
+                    let short_name = derive_pkg_name(&ev.store_path);
+                    if let Some(ref mp) = multi {
+                        match stage {
+                            OperationStage::Queued => {
+                                let pb = mp.add(ProgressBar::new_spinner());
+                                pb.set_style(style.clone());
+                                pb.set_message(format!("realizing {short_name}..."));
+                                pb.enable_steady_tick(Duration::from_millis(100));
+                                bars.insert(ev.store_path, pb);
+                            }
+                            OperationStage::Cached => {
+                                cached_count += 1;
+                                if let Some(pb) = bars.remove(&ev.store_path) {
+                                    pb.finish_with_message(format!("⊘ {short_name} (cached)"));
+                                } else {
+                                    let _ = mp.println(format!("⊘ {short_name} (cached)"));
+                                }
+                            }
+                            OperationStage::Completed => {
+                                realized_count += 1;
+                                if let Some(pb) = bars.remove(&ev.store_path) {
+                                    pb.finish_with_message(format!("✓ {short_name} (realized)"));
+                                } else {
+                                    let _ = mp.println(format!("✓ {short_name} (realized)"));
+                                }
+                            }
+                            OperationStage::Failed => {
+                                failed_count += 1;
+                                if let Some(pb) = bars.remove(&ev.store_path) {
+                                    pb.finish_with_message(format!("✗ {short_name}: {}", ev.message));
+                                } else {
+                                    let _ = mp.println(format!("✗ {short_name}: {}", ev.message));
+                                }
+                            }
+                            _ => {
+                                if let Some(pb) = bars.get(&ev.store_path) {
+                                    pb.set_message(format!("{short_name}: {}", ev.message));
+                                }
+                            }
+                        }
+                    } else {
+                        match stage {
+                            OperationStage::Cached => cached_count += 1,
+                            OperationStage::Completed => realized_count += 1,
+                            OperationStage::Failed => failed_count += 1,
+                            _ => {}
+                        }
+                        eprintln!("[{:?}] {} — {}", stage, ev.store_path, ev.message);
+                    }
                 }
                 Some(realize_update::Kind::Log(log)) => {
                     let text = String::from_utf8_lossy(&log.data);
-                    eprint!("{text}");
+                    if let Some(ref mp) = multi {
+                        let _ = mp.println(text.trim_end());
+                    } else {
+                        eprint!("{text}");
+                    }
                 }
                 Some(realize_update::Kind::Completed(info)) => {
                     completed.push(info);
                 }
                 None => {}
             }
+        }
+        for (_k, pb) in bars {
+            pb.finish_and_clear();
+        }
+        if show_progress {
+            let elapsed = start.elapsed().as_secs_f64();
+            let mut summary = format!(
+                "Realized {}/{} path(s) ({cached_count} cached, {realized_count} realized",
+                completed.len(),
+                total_paths
+            );
+            if failed_count > 0 {
+                summary.push_str(&format!(", {failed_count} failed"));
+            }
+            summary.push_str(&format!(") in {elapsed:.2}s"));
+            eprintln!("{summary}");
         }
         Ok((completed, materialized_paths))
     }
@@ -735,6 +854,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cli = Cli::parse();
+    let enable_progress = !cli.no_progress && std::io::stderr().is_terminal();
+    SHOW_PROGRESS.store(enable_progress, std::sync::atomic::Ordering::Relaxed);
     let daemon_addr = match &cli.command {
         Some(Commands::Profile { .. }) => cli.daemon_addr.as_deref().unwrap_or(""),
         _ => cli

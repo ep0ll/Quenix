@@ -1791,8 +1791,9 @@ impl EvalBridge for QuenixService {
             (s.scheduler.clone(), s.logs_tx.subscribe())
         };
         let svc = self.clone();
+        let concurrency = svc.sessions.services().max_concurrent_fetches.max(1);
 
-        let (tx, rx) = mpsc::channel(32);
+        let (tx, rx) = mpsc::channel(64);
         let log_tx = tx.clone();
         let log_forwarder = tokio::spawn(async move {
             loop {
@@ -1822,196 +1823,287 @@ impl EvalBridge for QuenixService {
             }
             let _log_guard = AbortGuard(log_forwarder);
 
-            for store_path_str in r.store_paths {
-                let queued = OperationEvent {
-                    session_id: r.session_id.clone(),
-                    store_path: store_path_str.clone(),
-                    stage: OperationStage::Queued as i32,
-                    cached: false,
-                    current: 0,
-                    total: 1,
-                    timestamp: None,
-                    message: "queued for realization".to_string(),
-                };
-                svc.emit_event(queued.clone());
-                if tx
-                    .send(Ok(RealizeUpdate {
-                        kind: Some(realize_update::Kind::Event(queued)),
-                    }))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
+            let aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let session_id = r.session_id.clone();
+            let keep_going = r.keep_going;
 
-                let sp = match svc.parse_store_path(&store_path_str) {
-                    Some((p, _)) => p,
-                    None => {
-                        let _ = tx
-                            .send(Err(Status::invalid_argument(format!(
-                                "invalid store path '{store_path_str}'"
-                            ))))
-                            .await;
-                        if !r.keep_going {
+            futures::stream::iter(r.store_paths)
+                .map(|store_path_str| {
+                    let svc = svc.clone();
+                    let scheduler = scheduler.clone();
+                    let tx = tx.clone();
+                    let aborted = aborted.clone();
+                    let session_id = session_id.clone();
+                    async move {
+                        if aborted.load(Ordering::Relaxed) {
                             return;
                         }
-                        continue;
-                    }
-                };
-
-                let was_cached = scheduler
-                    .path_info_service
-                    .has(*sp.digest())
-                    .await
-                    .unwrap_or(false);
-
-                let realize_res = match scheduler.realize_store_path(&sp.as_ref()).await {
-                    Ok(Some(info)) => Ok(Some(info)),
-                    Ok(None) => {
-                        crate::substituter::substitute_or_adopt(
-                            svc.sessions.services(),
-                            &svc.store_dir,
-                            &sp,
-                        )
-                        .await
-                    }
-                    Err(build_err) => {
-                        match crate::substituter::substitute_or_adopt(
-                            svc.sessions.services(),
-                            &svc.store_dir,
-                            &sp,
-                        )
-                        .await
-                        {
-                            Ok(Some(info)) => Ok(Some(info)),
-                            Ok(None) => Err(build_err.to_string()),
-                            Err(sub_err) => Err(format!("{build_err}; substituter: {sub_err}")),
-                        }
-                    }
-                };
-
-                match realize_res {
-                    Ok(Some(info)) => {
-                        let mut message = if was_cached {
-                            "cache hit".to_string()
-                        } else {
-                            "realized".to_string()
+                        let queued = OperationEvent {
+                            session_id: session_id.clone(),
+                            store_path: store_path_str.clone(),
+                            stage: OperationStage::Queued as i32,
+                            cached: false,
+                            current: 0,
+                            total: 1,
+                            timestamp: None,
+                            message: "queued for realization".to_string(),
                         };
-                        if let Some(dest_root) = &svc.sessions.services().materialize_dir {
-                            match crate::substituter::materialize_closure(
-                                svc.sessions.services(),
-                                &info,
-                                dest_root,
-                            )
+                        svc.emit_event(queued.clone());
+                        if tx
+                            .send(Ok(RealizeUpdate {
+                                kind: Some(realize_update::Kind::Event(queued)),
+                            }))
                             .await
-                            {
-                                Ok(mat_path) => {
-                                    message = format!("{message}; materialized={}", mat_path.display());
+                            .is_err()
+                        {
+                            aborted.store(true, Ordering::Relaxed);
+                            return;
+                        }
+
+                        let sp = match svc.parse_store_path(&store_path_str) {
+                            Some((p, _)) => p,
+                            None => {
+                                let _ = tx
+                                    .send(Err(Status::invalid_argument(format!(
+                                        "invalid store path '{store_path_str}'"
+                                    ))))
+                                    .await;
+                                if !keep_going {
+                                    aborted.store(true, Ordering::Relaxed);
                                 }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        store_path = %store_path_str,
-                                        error = %e,
-                                        "failed to materialize store path"
-                                    );
+                                return;
+                            }
+                        };
+
+                        // Zero-copy fast path: if materializing directly into `store_dir` and the
+                        // store path is already on disk, skip build/ingest/hashing/materialization.
+                        let services = svc.sessions.services();
+                        if let Some(dest_root) = &services.materialize_dir
+                            && dest_root == Path::new(svc.store_dir.trim_end_matches('/'))
+                        {
+                            let disk_path = dest_root.join(sp.to_string());
+                            if disk_path.exists() {
+                                let cached_info = services
+                                    .path_info_service
+                                    .get(*sp.digest())
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                let ev = OperationEvent {
+                                    session_id: session_id.clone(),
+                                    store_path: store_path_str.clone(),
+                                    stage: OperationStage::Cached as i32,
+                                    cached: true,
+                                    current: 1,
+                                    total: 1,
+                                    timestamp: None,
+                                    message: format!(
+                                        "cache hit (on disk); materialized={}",
+                                        disk_path.display()
+                                    ),
+                                };
+                                svc.emit_event(ev.clone());
+                                let _ = tx
+                                    .send(Ok(RealizeUpdate {
+                                        kind: Some(realize_update::Kind::Event(ev)),
+                                    }))
+                                    .await;
+                                let completed = match cached_info {
+                                    Some(info) => StorePathInfo {
+                                        store_path: info.store_path.to_absolute_path(),
+                                        nar_sha256: Bytes::copy_from_slice(&info.nar_sha256),
+                                        nar_size: info.nar_size,
+                                        references: info
+                                            .references
+                                            .iter()
+                                            .map(|p| p.to_absolute_path())
+                                            .collect(),
+                                        deriver: info
+                                            .deriver
+                                            .map(|d| d.to_absolute_path())
+                                            .unwrap_or_default(),
+                                    },
+                                    None => StorePathInfo {
+                                        store_path: sp.to_absolute_path(),
+                                        nar_sha256: Bytes::new(),
+                                        nar_size: 0,
+                                        references: Vec::new(),
+                                        deriver: String::new(),
+                                    },
+                                };
+                                if tx
+                                    .send(Ok(RealizeUpdate {
+                                        kind: Some(realize_update::Kind::Completed(completed)),
+                                    }))
+                                    .await
+                                    .is_err()
+                                {
+                                    aborted.store(true, Ordering::Relaxed);
+                                }
+                                return;
+                            }
+                        }
+
+                        let was_cached = scheduler
+                            .path_info_service
+                            .has(*sp.digest())
+                            .await
+                            .unwrap_or(false);
+
+                        let realize_res = match scheduler.realize_store_path(&sp.as_ref()).await {
+                            Ok(Some(info)) => Ok(Some(info)),
+                            Ok(None) => {
+                                crate::substituter::substitute_or_adopt(
+                                    services,
+                                    &svc.store_dir,
+                                    &sp,
+                                )
+                                .await
+                            }
+                            Err(build_err) => {
+                                match crate::substituter::substitute_or_adopt(
+                                    services,
+                                    &svc.store_dir,
+                                    &sp,
+                                )
+                                .await
+                                {
+                                    Ok(Some(info)) => Ok(Some(info)),
+                                    Ok(None) => Err(build_err.to_string()),
+                                    Err(sub_err) => {
+                                        Err(format!("{build_err}; substituter: {sub_err}"))
+                                    }
+                                }
+                            }
+                        };
+
+                        match realize_res {
+                            Ok(Some(info)) => {
+                                let mut message = if was_cached {
+                                    "cache hit".to_string()
+                                } else {
+                                    "realized".to_string()
+                                };
+                                if let Some(dest_root) = &services.materialize_dir {
+                                    match crate::substituter::materialize_closure(
+                                        services, &info, dest_root,
+                                    )
+                                    .await
+                                    {
+                                        Ok(mat_path) => {
+                                            message = format!(
+                                                "{message}; materialized={}",
+                                                mat_path.display()
+                                            );
+                                        }
+                                        Err(e) => {
+                                            tracing::warn!(
+                                                store_path = %store_path_str,
+                                                error = %e,
+                                                "failed to materialize store path"
+                                            );
+                                        }
+                                    }
+                                }
+                                let ev = OperationEvent {
+                                    session_id: session_id.clone(),
+                                    store_path: store_path_str.clone(),
+                                    stage: if was_cached {
+                                        OperationStage::Cached as i32
+                                    } else {
+                                        OperationStage::Completed as i32
+                                    },
+                                    cached: was_cached,
+                                    current: 1,
+                                    total: 1,
+                                    timestamp: None,
+                                    message,
+                                };
+                                svc.emit_event(ev.clone());
+                                let _ = tx
+                                    .send(Ok(RealizeUpdate {
+                                        kind: Some(realize_update::Kind::Event(ev)),
+                                    }))
+                                    .await;
+                                let done = RealizeUpdate {
+                                    kind: Some(realize_update::Kind::Completed(StorePathInfo {
+                                        store_path: info.store_path.to_absolute_path(),
+                                        nar_sha256: Bytes::copy_from_slice(&info.nar_sha256),
+                                        nar_size: info.nar_size,
+                                        references: info
+                                            .references
+                                            .iter()
+                                            .map(|p| p.to_absolute_path())
+                                            .collect(),
+                                        deriver: info
+                                            .deriver
+                                            .map(|d| d.to_absolute_path())
+                                            .unwrap_or_default(),
+                                    })),
+                                };
+                                if tx.send(Ok(done)).await.is_err() {
+                                    aborted.store(true, Ordering::Relaxed);
+                                }
+                            }
+                            Ok(None) => {
+                                let ev = OperationEvent {
+                                    session_id: session_id.clone(),
+                                    store_path: store_path_str.clone(),
+                                    stage: OperationStage::Failed as i32,
+                                    cached: false,
+                                    current: 0,
+                                    total: 1,
+                                    timestamp: None,
+                                    message: "unknown store path".to_string(),
+                                };
+                                svc.emit_event(ev.clone());
+                                let _ = tx
+                                    .send(Ok(RealizeUpdate {
+                                        kind: Some(realize_update::Kind::Event(ev)),
+                                    }))
+                                    .await;
+                                if !keep_going {
+                                    let _ = tx
+                                        .send(Err(Status::not_found(format!(
+                                            "unknown store path: {store_path_str}"
+                                        ))))
+                                        .await;
+                                    aborted.store(true, Ordering::Relaxed);
+                                }
+                            }
+                            Err(e) => {
+                                let ev = OperationEvent {
+                                    session_id: session_id.clone(),
+                                    store_path: store_path_str.clone(),
+                                    stage: OperationStage::Failed as i32,
+                                    cached: false,
+                                    current: 0,
+                                    total: 1,
+                                    timestamp: None,
+                                    message: e.clone(),
+                                };
+                                svc.emit_event(ev.clone());
+                                let _ = tx
+                                    .send(Ok(RealizeUpdate {
+                                        kind: Some(realize_update::Kind::Event(ev)),
+                                    }))
+                                    .await;
+                                if !keep_going {
+                                    let _ = tx
+                                        .send(Err(crate::errors::build_failed(
+                                            &store_path_str,
+                                            quenix_proto::common::v1::build_failed_error::Cause::Other(e),
+                                        )))
+                                        .await;
+                                    aborted.store(true, Ordering::Relaxed);
                                 }
                             }
                         }
-                        let ev = OperationEvent {
-                            session_id: r.session_id.clone(),
-                            store_path: store_path_str.clone(),
-                            stage: if was_cached {
-                                OperationStage::Cached as i32
-                            } else {
-                                OperationStage::Completed as i32
-                            },
-                            cached: was_cached,
-                            current: 1,
-                            total: 1,
-                            timestamp: None,
-                            message,
-                        };
-                        svc.emit_event(ev.clone());
-                        let _ = tx
-                            .send(Ok(RealizeUpdate {
-                                kind: Some(realize_update::Kind::Event(ev)),
-                            }))
-                            .await;
-                        let done = RealizeUpdate {
-                            kind: Some(realize_update::Kind::Completed(StorePathInfo {
-                                store_path: info.store_path.to_absolute_path(),
-                                nar_sha256: Bytes::copy_from_slice(&info.nar_sha256),
-                                nar_size: info.nar_size,
-                                references: info
-                                    .references
-                                    .iter()
-                                    .map(|p| p.to_absolute_path())
-                                    .collect(),
-                                deriver: info
-                                    .deriver
-                                    .map(|d| d.to_absolute_path())
-                                    .unwrap_or_default(),
-                            })),
-                        };
-                        if tx.send(Ok(done)).await.is_err() {
-                            return;
-                        }
                     }
-                    Ok(None) => {
-                        let ev = OperationEvent {
-                            session_id: r.session_id.clone(),
-                            store_path: store_path_str.clone(),
-                            stage: OperationStage::Failed as i32,
-                            cached: false,
-                            current: 0,
-                            total: 1,
-                            timestamp: None,
-                            message: "unknown store path".to_string(),
-                        };
-                        svc.emit_event(ev.clone());
-                        let _ = tx
-                            .send(Ok(RealizeUpdate {
-                                kind: Some(realize_update::Kind::Event(ev)),
-                            }))
-                            .await;
-                        if !r.keep_going {
-                            let _ = tx
-                                .send(Err(Status::not_found(format!(
-                                    "unknown store path: {store_path_str}"
-                                ))))
-                                .await;
-                            return;
-                        }
-                    }
-                    Err(e) => {
-                        let ev = OperationEvent {
-                            session_id: r.session_id.clone(),
-                            store_path: store_path_str.clone(),
-                            stage: OperationStage::Failed as i32,
-                            cached: false,
-                            current: 0,
-                            total: 1,
-                            timestamp: None,
-                            message: e.clone(),
-                        };
-                        svc.emit_event(ev.clone());
-                        let _ = tx
-                            .send(Ok(RealizeUpdate {
-                                kind: Some(realize_update::Kind::Event(ev)),
-                            }))
-                            .await;
-                        if !r.keep_going {
-                            let _ = tx
-                                .send(Err(crate::errors::build_failed(
-                                    &store_path_str,
-                                    quenix_proto::common::v1::build_failed_error::Cause::Other(e),
-                                )))
-                                .await;
-                            return;
-                        }
-                    }
-                }
-            }
+                })
+                .buffer_unordered(concurrency)
+                .for_each(|()| async {})
+                .await;
         });
 
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))

@@ -7,7 +7,9 @@ use std::collections::{HashMap, HashSet};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 
+use futures::future::join_all;
 use nix_compat::nixbase32;
 use nix_compat::nixhash::{CAHash, NixHash};
 use nix_compat::store_path::StorePath;
@@ -19,6 +21,7 @@ use snix_store::path_info::PathInfo;
 use snix_store::pathinfoservice::PathInfoService;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+use tokio::sync::Mutex;
 
 use crate::session::DaemonServices;
 
@@ -163,20 +166,24 @@ pub async fn substitute_or_adopt(
     store_dir: &str,
     sp: &StorePath,
 ) -> Result<Option<PathInfo>, String> {
-    let mut visited = HashSet::new();
-    substitute_recursive(services, store_dir, sp, &mut visited).await
+    let visited = Arc::new(Mutex::new(HashSet::new()));
+    substitute_recursive(services, store_dir, sp, visited).await
 }
 
 fn substitute_recursive<'a>(
     services: &'a DaemonServices,
     store_dir: &'a str,
     sp: &'a StorePath,
-    visited: &'a mut HashSet<String>,
+    visited: Arc<Mutex<HashSet<String>>>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<PathInfo>, String>> + Send + 'a>>
 {
     Box::pin(async move {
         let sp_abs = sp.to_absolute_path();
-        if !visited.insert(sp_abs.clone()) {
+        let inserted = {
+            let mut v = visited.lock().await;
+            v.insert(sp_abs.clone())
+        };
+        if !inserted {
             return services
                 .path_info_service
                 .get(*sp.digest())
@@ -253,17 +260,23 @@ fn substitute_recursive<'a>(
             "substituting store path from binary cache"
         );
 
-        // Fetch references first (skipping self-references).
-        let mut references = Vec::new();
-        for ref_str in &narinfo.references {
-            if ref_str == &narinfo.store_path {
-                continue;
+        // Fetch references concurrently (skipping self-references).
+        let ref_paths: Vec<StorePath> = narinfo
+            .references
+            .iter()
+            .filter(|ref_str| *ref_str != &narinfo.store_path)
+            .filter_map(|ref_str| StorePath::from_absolute_path_full(ref_str).ok().map(|(p, _)| p))
+            .collect();
+        let ref_futs = ref_paths.iter().map(|ref_sp| {
+            let visited = visited.clone();
+            async move {
+                substitute_recursive(services, store_dir, ref_sp, visited).await
             }
-            if let Ok((ref_sp, _)) = StorePath::from_absolute_path_full(ref_str) {
-                let _ = substitute_recursive(services, store_dir, &ref_sp, visited).await?;
-                references.push(ref_sp);
-            }
+        });
+        for res in join_all(ref_futs).await {
+            let _ = res?;
         }
+        let references = ref_paths;
 
         let base = sub_url.trim_end_matches('/');
         let nar_url = if narinfo.url.starts_with("http://") || narinfo.url.starts_with("https://") {
