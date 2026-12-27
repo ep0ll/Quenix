@@ -114,15 +114,22 @@ Both service definitions listen on `unix:///tmp/quenixd.sock` and run `/usr/loca
 
 ### 1. Start the daemon
 
+For evaluation only:
+
 ```sh
 quenixd --listen-unix /tmp/quenixd.sock
 ```
 
-Or listen over TCP (default `127.0.0.1:8001`):
+For substituting and running packages on macOS/Linux (materializing runtime closures directly into `/nix/store` so dynamic libraries resolve):
 
 ```sh
-quenixd --listen 127.0.0.1:8001
+sudo RUST_LOG=warn quenixd \
+  --listen 127.0.0.1:8001 \
+  --substituter cache.nixos.org \
+  --materialize-dir /nix/store
 ```
+
+*(Include the `https://` scheme on `--substituter` and `http://` on `--daemon-addr` when connecting over TCP. `quenixd` silences `nix_compat::derivation::builder` shadow warnings by default; opt back in via `RUST_LOG=nix_compat::derivation::builder=warn`.)*
 
 ### 2. Evaluate an expression
 
@@ -143,7 +150,28 @@ quenix-eval \
   --expr "(import $NIXPKGS { system = \"aarch64-darwin\"; config = {}; overlays = []; }).hello.drvPath"
 ```
 
-### 4. Evaluate a file and show warnings
+### 4. Install multiple packages into a profile
+
+```sh
+NIXPKGS=/path/to/nixpkgs
+quenix-eval \
+  --daemon-addr 127.0.0.1:8001 \
+  install \
+  --nixpkgs "$NIXPKGS" \
+  -p hello -p jq -p fd
+```
+
+### 5. Launch a shell or run a package
+
+```sh
+quenix-eval \
+  --daemon-addr 127.0.0.1:8001 \
+  shell \
+  --nixpkgs "$NIXPKGS" \
+  -p hello -p jq -c "hello && jq --version"
+```
+
+### 6. Evaluate a file and show warnings
 
 ```sh
 quenix-eval \
@@ -168,18 +196,35 @@ quenix-eval \
 | `--build-service-addr` | `QUENIXD_BUILD_SERVICE_ADDR` | `dummy:` | Build service backend address |
 | `--max-concurrent-jobs` | `QUENIXD_MAX_CONCURRENT_JOBS` | `4` | Maximum concurrent build jobs |
 | `--max-concurrent-fetches` | `QUENIXD_MAX_CONCURRENT_FETCHES` | `4` | Maximum concurrent source fetches |
+| `--substituter` | `QUENIXD_SUBSTITUTERS` | *(none)* | HTTP binary cache URL(s), repeatable or comma-separated |
+| `--materialize-dir` | `QUENIXD_MATERIALIZE_DIR` | *(none)* | Directory to materialize realized closures into (use `/nix/store` for runnable binaries) |
 
 ### `quenix-eval`
 
+Global flags (apply to legacy flat invocation and subcommands):
+
 | Flag | Environment Variable | Description |
 | --- | --- | --- |
-| `--daemon-addr` | `QUENIX_DAEMON_ADDR` | Daemon gRPC address (e.g. `unix:///tmp/quenixd.sock` or TCP `127.0.0.1:8001`) |
-| `-e, --expr` | — | Nix expression to evaluate (conflicts with `--file`) |
-| `-f, --file` | — | Path to a `.nix` file to evaluate (conflicts with `--expr`) |
+| `--daemon-addr` | `QUENIX_DAEMON_ADDR` | Daemon gRPC address (e.g. `unix:///tmp/quenixd.sock` or TCP `127.0.0.1:8001`); optional for `profile` |
 | `--pure` | — | Enable pure evaluation mode |
 | `--allowed-root` | — | Allowed filesystem root path (repeatable) |
-| `--strict-sandbox` | — | Enforce strict filesystem sandboxing |
+| `--strict-sandbox` | — | Enforce strict filesystem sandboxing (for `eval` and `build` without `--out-link`) |
 | `--show-warnings` | — | Print formatted evaluation warnings |
+
+Legacy flat flags also support `-e/--expr`, `-f/--file`, `--realize`, `--install`, `--shell`, `--run <CMD>`, `--profile`, `--out-link`, `--keep-going`, and `--json`.
+
+Subcommands:
+
+| Command | Purpose |
+| --- | --- |
+| `eval` | Evaluate a Nix expression or file (`-e`, `-f`, `--json`) |
+| `build` | Evaluate and realize store paths or derivations (`-p`, `--nixpkgs`, `--store-path`, `--out-link`, `--keep-going`, `--json`) |
+| `shell` | Realize packages and spawn `$SHELL` with their `bin/` on `PATH` (`-p`, `--nixpkgs`, `-c`, `--keep-going`) |
+| `run` | Realize a package and execute its binary (`-p`, `--nixpkgs`, `-- [args...]`) |
+| `install` | Realize packages and install into a versioned profile (`-p`, `--nixpkgs`, `--profile`, `--keep-going`) |
+| `profile list \| remove \| rollback \| history` | Manage local profile generations and manifests |
+| `store info \| path-info \| missing \| disk-usage \| gc \| add-root` | Inspect and manage the `quenixd` store |
+| `derivation show` | Evaluate a `.drvPath` and display its output map |
 
 ## Builtin Coverage
 

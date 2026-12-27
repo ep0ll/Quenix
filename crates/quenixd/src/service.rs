@@ -1865,8 +1865,58 @@ impl EvalBridge for QuenixService {
                     .await
                     .unwrap_or(false);
 
-                match scheduler.realize_store_path(&sp.as_ref()).await {
+                let realize_res = match scheduler.realize_store_path(&sp.as_ref()).await {
+                    Ok(Some(info)) => Ok(Some(info)),
+                    Ok(None) => {
+                        crate::substituter::substitute_or_adopt(
+                            svc.sessions.services(),
+                            &svc.store_dir,
+                            &sp,
+                        )
+                        .await
+                    }
+                    Err(build_err) => {
+                        match crate::substituter::substitute_or_adopt(
+                            svc.sessions.services(),
+                            &svc.store_dir,
+                            &sp,
+                        )
+                        .await
+                        {
+                            Ok(Some(info)) => Ok(Some(info)),
+                            Ok(None) => Err(build_err.to_string()),
+                            Err(sub_err) => Err(format!("{build_err}; substituter: {sub_err}")),
+                        }
+                    }
+                };
+
+                match realize_res {
                     Ok(Some(info)) => {
+                        let mut message = if was_cached {
+                            "cache hit".to_string()
+                        } else {
+                            "realized".to_string()
+                        };
+                        if let Some(dest_root) = &svc.sessions.services().materialize_dir {
+                            match crate::substituter::materialize_closure(
+                                svc.sessions.services(),
+                                &info,
+                                dest_root,
+                            )
+                            .await
+                            {
+                                Ok(mat_path) => {
+                                    message = format!("{message}; materialized={}", mat_path.display());
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        store_path = %store_path_str,
+                                        error = %e,
+                                        "failed to materialize store path"
+                                    );
+                                }
+                            }
+                        }
                         let ev = OperationEvent {
                             session_id: r.session_id.clone(),
                             store_path: store_path_str.clone(),
@@ -1879,11 +1929,7 @@ impl EvalBridge for QuenixService {
                             current: 1,
                             total: 1,
                             timestamp: None,
-                            message: if was_cached {
-                                "cache hit".to_string()
-                            } else {
-                                "realized".to_string()
-                            },
+                            message,
                         };
                         svc.emit_event(ev.clone());
                         let _ = tx
@@ -1946,7 +1992,7 @@ impl EvalBridge for QuenixService {
                             current: 0,
                             total: 1,
                             timestamp: None,
-                            message: e.to_string(),
+                            message: e.clone(),
                         };
                         svc.emit_event(ev.clone());
                         let _ = tx
@@ -1958,9 +2004,7 @@ impl EvalBridge for QuenixService {
                             let _ = tx
                                 .send(Err(crate::errors::build_failed(
                                     &store_path_str,
-                                    quenix_proto::common::v1::build_failed_error::Cause::Other(
-                                        e.to_string(),
-                                    ),
+                                    quenix_proto::common::v1::build_failed_error::Cause::Other(e),
                                 )))
                                 .await;
                             return;

@@ -3086,6 +3086,8 @@ dependencies = [
  "landlock",
  "quenix-eval-client",
  "quenix-proto",
+ "serde",
+ "serde_json",
  "tokio",
  "tonic",
  "tower 0.4.13",

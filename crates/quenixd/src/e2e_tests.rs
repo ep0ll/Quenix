@@ -72,6 +72,8 @@ async fn start_test_daemon() -> TestDaemon {
         build_service,
         max_concurrent_jobs: 2,
         max_concurrent_fetches: 2,
+        substituters: Vec::new(),
+        materialize_dir: None,
     };
 
     let svc = QuenixService::new("/nix/store".to_string(), "dummy:".to_string(), services);

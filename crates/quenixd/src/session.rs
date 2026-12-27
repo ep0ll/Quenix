@@ -75,6 +75,8 @@ pub struct DaemonServices {
     pub build_service: Arc<dyn BuildService>,
     pub max_concurrent_jobs: usize,
     pub max_concurrent_fetches: usize,
+    pub substituters: Vec<String>,
+    pub materialize_dir: Option<PathBuf>,
 }
 
 /// Isolated state for a single evaluation session.

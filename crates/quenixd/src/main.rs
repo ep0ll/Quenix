@@ -3,6 +3,7 @@ mod policy;
 mod service;
 mod session;
 mod store_helpers;
+mod substituter;
 #[cfg(test)]
 mod e2e_tests;
 
@@ -61,12 +62,26 @@ struct Cli {
     /// Maximum concurrent source fetches.
     #[arg(long, env = "QUENIXD_MAX_CONCURRENT_FETCHES", default_value_t = 4)]
     max_concurrent_fetches: usize,
+
+    /// HTTP binary cache substituter URL(s) (repeatable, e.g. `https://cache.nixos.org`).
+    #[arg(long = "substituter", env = "QUENIXD_SUBSTITUTERS", value_delimiter = ',')]
+    substituters: Vec<String>,
+
+    /// Optional local directory to materialize realized store paths into for shells/profiles.
+    #[arg(long, env = "QUENIXD_MATERIALIZE_DIR")]
+    materialize_dir: Option<std::path::PathBuf>,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut env_filter = tracing_subscriber::EnvFilter::from_default_env();
+    // Silence upstream `nix_compat::derivation::builder` shadow warnings unless explicitly enabled.
+    let raw_rust_log = std::env::var("RUST_LOG").unwrap_or_default();
+    if !raw_rust_log.contains("nix_compat::derivation::builder") {
+        env_filter = env_filter.add_directive("nix_compat::derivation::builder=error".parse()?);
+    }
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(env_filter)
         .init();
 
     let cli = Cli::parse();
@@ -101,6 +116,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         build_service,
         max_concurrent_jobs: cli.max_concurrent_jobs.max(1),
         max_concurrent_fetches: cli.max_concurrent_fetches.max(1),
+        substituters: cli.substituters,
+        materialize_dir: cli.materialize_dir,
     };
 
     let svc = QuenixService::new(cli.store_dir, cli.build_service_addr, services);
