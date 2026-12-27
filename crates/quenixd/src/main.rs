@@ -182,10 +182,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(http_addr) = cli.castore_http_listen {
         let empty_dir = snix_castore::Directory::default();
-        let root_node = snix_castore::Node::Directory {
-            digest: empty_dir.digest(),
-            size: empty_dir.size(),
-        };
+        let digest = empty_dir.digest();
+        let size = empty_dir.size();
+        services.directory_service.put(empty_dir).await?;
+        let root_node = snix_castore::Node::Directory { digest, size };
         let app_state = std::sync::Arc::new(snix_castore_http::app_state::AppConfig {
             blob_engine: services.blob_engine.clone(),
             directory_service: services.directory_service.clone(),
