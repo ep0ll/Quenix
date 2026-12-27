@@ -269,7 +269,19 @@ async fn run_local_build(
         ));
         write_node(&blob_engine, &directory_service, node, &tmp_dest)
             .await
-            .map_err(|message| BuildFailure::Other { message })?;
+            .map_err(|message| {
+                let is_perm = message.contains("Permission denied")
+                    || message.contains("os error 13");
+                if is_perm && store_dir == Path::new("/nix/store") {
+                    BuildFailure::Other {
+                        message: format!(
+                            "{message} — /nix/store is not writable by this user; run quenixd with write access to /nix/store (e.g. `sudo quenixd ...` or a user in group nixbld)"
+                        ),
+                    }
+                } else {
+                    BuildFailure::Other { message }
+                }
+            })?;
         if let Err(e) = std::fs::rename(&tmp_dest, &dest) {
             let _ = std::fs::remove_dir_all(&tmp_dest);
             let _ = std::fs::remove_file(&tmp_dest);

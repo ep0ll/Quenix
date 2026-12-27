@@ -71,6 +71,18 @@ struct Cli {
     /// Optional local directory to materialize realized store paths into for shells/profiles.
     #[arg(long, env = "QUENIXD_MATERIALIZE_DIR")]
     materialize_dir: Option<std::path::PathBuf>,
+
+    /// Optional HTTP listen address to serve this daemon's store as a Nix binary cache via `nar-bridge`.
+    #[arg(long, env = "QUENIXD_NAR_BRIDGE_LISTEN")]
+    nar_bridge_listen: Option<SocketAddr>,
+
+    /// Priority advertised in `/nix-cache-info` when `--nar-bridge-listen` is enabled.
+    #[arg(long, env = "QUENIXD_NAR_BRIDGE_PRIORITY", default_value_t = 40)]
+    nar_bridge_priority: u64,
+
+    /// Optional HTTP listen address to serve castore objects via `snix-castore-http`.
+    #[arg(long, env = "QUENIXD_CASTORE_HTTP_LISTEN")]
+    castore_http_listen: Option<SocketAddr>,
 }
 
 #[tokio::main]
@@ -150,6 +162,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         substituters: cli.substituters,
         materialize_dir: cli.materialize_dir,
     };
+
+    if let Some(nb_addr) = cli.nar_bridge_listen {
+        let nb_state = nar_bridge::AppState::new(
+            services.blob_engine.clone(),
+            services.directory_service.clone(),
+            services.path_info_service.clone(),
+            std::num::NonZeroUsize::new(1000).expect("nonzero capacity"),
+        );
+        let nb_router = nar_bridge::gen_router(cli.nar_bridge_priority).with_state(nb_state);
+        let nb_listener = tokio::net::TcpListener::bind(nb_addr).await?;
+        tracing::info!(addr = %nb_addr, "starting nar-bridge HTTP binary cache server");
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(nb_listener, nb_router).await {
+                tracing::error!(error = %e, "nar-bridge server exited with error");
+            }
+        });
+    }
+
+    if let Some(http_addr) = cli.castore_http_listen {
+        let empty_dir = snix_castore::Directory::default();
+        let root_node = snix_castore::Node::Directory {
+            digest: empty_dir.digest(),
+            size: empty_dir.size(),
+        };
+        let app_state = std::sync::Arc::new(snix_castore_http::app_state::AppConfig {
+            blob_engine: services.blob_engine.clone(),
+            directory_service: services.directory_service.clone(),
+            root_node,
+            index_names: vec!["index.html".to_string()],
+            auto_index: true,
+        });
+        let http_router = snix_castore_http::router::gen_router(app_state);
+        let http_listener = tokio::net::TcpListener::bind(http_addr).await?;
+        tracing::info!(addr = %http_addr, "starting snix-castore-http server");
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(http_listener, http_router).await {
+                tracing::error!(error = %e, "snix-castore-http server exited with error");
+            }
+        });
+    }
 
     let svc = QuenixService::new(cli.store_dir, cli.build_service_addr, services);
 

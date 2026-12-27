@@ -24,11 +24,16 @@ nix-compat = { path = "deps/snix/snix/nix-compat", default-features = false, fea
 
 # Privileged daemon store/build crates (used ONLY by `quenixd`, never by evaluator crates).
 snix-castore = { path = "deps/snix/snix/castore" }
+snix-castore-http = { path = "deps/snix/snix/castore-http" }
 snix-store = { path = "deps/snix/snix/store", default-features = false, features = [] }
 snix-build = { path = "deps/snix/snix/build" }
 snix-build-glue = { path = "deps/snix/snix/build-glue" }
+snix-glue = { path = "deps/snix/snix/glue", default-features = false }
+snix-serde = { path = "deps/snix/snix/serde" }
+nar-bridge = { path = "deps/snix/snix/nar-bridge" }
 
 # Protobuf & gRPC (aligned with snix/snix/Cargo.toml versions)
+axum = "0.8.8"
 bytes = "1.7.1"
 bstr = "1.10.0"
 clap = { version = "4.5.16", features = ["derive", "env"] }
