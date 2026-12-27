@@ -113,6 +113,20 @@ impl LockFile {
                 lock.root
             )));
         }
+        // Validate any `narHash` fields using `nix_compat::nixhash::NixHash`.
+        for (name, node) in &lock.nodes {
+            if let Some(locked) = &node.locked {
+                if let Some(nar_hash) = &locked.nar_hash {
+                    if !nar_hash.is_empty() {
+                        nix_compat::nixhash::NixHash::from_str(nar_hash, None).map_err(|e| {
+                            FlakeError::LockParse(format!(
+                                "invalid narHash '{nar_hash}' on lock node '{name}': {e}"
+                            ))
+                        })?;
+                    }
+                }
+            }
+        }
         Ok(lock)
     }
 

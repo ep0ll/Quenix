@@ -334,44 +334,10 @@ pub fn quenix_builtins(backend: GrpcGlueBackend) -> Vec<(&'static str, Value)> {
         Ok(Value::attrs(attrs))
     }));
 
-    // `builtins.flakeRefToString`: inverse of `parseFlakeRef`.
+    // `builtins.flakeRefToString`: inverse of `parseFlakeRef`, reusing `nix_compat::flakeref::FlakeRef`.
     out.push(make_builtin("flakeRefToString", 1, |co, mut args| async move {
         let attrs = args.pop().unwrap().to_attrs()?;
-        let ref_type = opt_string_attr_opt(&co, &attrs, "type")
-            .await?
-            .ok_or_else(|| ErrorKind::AttributeNotFound {
-                name: "type".to_string(),
-            })?;
-        let out_str = match ref_type.as_str() {
-            "github" | "gitlab" | "sourcehut" => {
-                let owner = opt_string_attr_opt(&co, &attrs, "owner")
-                    .await?
-                    .unwrap_or_default();
-                let repo = opt_string_attr_opt(&co, &attrs, "repo")
-                    .await?
-                    .unwrap_or_default();
-                let r = opt_string_attr_opt(&co, &attrs, "ref")
-                    .await?
-                    .or(opt_string_attr_opt(&co, &attrs, "rev").await?);
-                match r {
-                    Some(r) if !r.is_empty() => format!("{ref_type}:{owner}/{repo}/{r}"),
-                    _ => format!("{ref_type}:{owner}/{repo}"),
-                }
-            }
-            "path" => {
-                let p = opt_string_attr_opt(&co, &attrs, "path")
-                    .await?
-                    .unwrap_or_default();
-                format!("path:{p}")
-            }
-            "indirect" => opt_string_attr_opt(&co, &attrs, "id")
-                .await?
-                .unwrap_or_default(),
-            _ => match opt_string_attr_opt(&co, &attrs, "url").await? {
-                Some(u) => u,
-                None => format!("{ref_type}:"),
-            },
-        };
+        let out_str = flake_ref_attrs_to_string(&co, &attrs).await?;
         Ok(Value::from(out_str))
     }));
 
@@ -539,6 +505,151 @@ pub fn quenix_builtins(backend: GrpcGlueBackend) -> Vec<(&'static str, Value)> {
                         }
                         Ok(Value::attrs(NixAttrs::from_iter(out_attrs)))
                     }
+                    "github" | "gitlab" | "sourcehut" | "indirect" => {
+                        let rev = opt_string_attr_opt(&co, &attrs, "rev").await?;
+                        let r#ref = opt_string_attr_opt(&co, &attrs, "ref").await?;
+                        let url = match tree_type.as_str() {
+                            "github" => {
+                                let owner = opt_string_attr_opt(&co, &attrs, "owner")
+                                    .await?
+                                    .ok_or_else(|| ErrorKind::AttributeNotFound {
+                                        name: "owner".to_string(),
+                                    })?;
+                                let repo = opt_string_attr_opt(&co, &attrs, "repo")
+                                    .await?
+                                    .ok_or_else(|| ErrorKind::AttributeNotFound {
+                                        name: "repo".to_string(),
+                                    })?;
+                                let host = opt_string_attr_opt(&co, &attrs, "host")
+                                    .await?
+                                    .unwrap_or_else(|| "github.com".to_string());
+                                let target = rev
+                                    .as_deref()
+                                    .or(r#ref.as_deref())
+                                    .unwrap_or("HEAD");
+                                if host == "github.com" {
+                                    format!("https://api.github.com/repos/{owner}/{repo}/tarball/{target}")
+                                } else {
+                                    format!("https://{host}/api/v3/repos/{owner}/{repo}/tarball/{target}")
+                                }
+                            }
+                            "gitlab" => {
+                                let owner = opt_string_attr_opt(&co, &attrs, "owner")
+                                    .await?
+                                    .ok_or_else(|| ErrorKind::AttributeNotFound {
+                                        name: "owner".to_string(),
+                                    })?;
+                                let repo = opt_string_attr_opt(&co, &attrs, "repo")
+                                    .await?
+                                    .ok_or_else(|| ErrorKind::AttributeNotFound {
+                                        name: "repo".to_string(),
+                                    })?;
+                                let host = opt_string_attr_opt(&co, &attrs, "host")
+                                    .await?
+                                    .unwrap_or_else(|| "gitlab.com".to_string());
+                                let target = rev
+                                    .as_deref()
+                                    .or(r#ref.as_deref())
+                                    .unwrap_or("HEAD");
+                                format!(
+                                    "https://{host}/api/v4/projects/{owner}%2F{repo}/repository/archive.tar.gz?sha={target}"
+                                )
+                            }
+                            "sourcehut" => {
+                                let owner = opt_string_attr_opt(&co, &attrs, "owner")
+                                    .await?
+                                    .ok_or_else(|| ErrorKind::AttributeNotFound {
+                                        name: "owner".to_string(),
+                                    })?;
+                                let repo = opt_string_attr_opt(&co, &attrs, "repo")
+                                    .await?
+                                    .ok_or_else(|| ErrorKind::AttributeNotFound {
+                                        name: "repo".to_string(),
+                                    })?;
+                                let host = opt_string_attr_opt(&co, &attrs, "host")
+                                    .await?
+                                    .unwrap_or_else(|| "git.sr.ht".to_string());
+                                let target = rev
+                                    .as_deref()
+                                    .or(r#ref.as_deref())
+                                    .unwrap_or("HEAD");
+                                format!("https://{host}/{owner}/{repo}/archive/{target}.tar.gz")
+                            }
+                            _ => {
+                                let id = opt_string_attr_opt(&co, &attrs, "id")
+                                    .await?
+                                    .ok_or_else(|| ErrorKind::AttributeNotFound {
+                                        name: "id".to_string(),
+                                    })?;
+                                match id.as_str() {
+                                    "nixpkgs" => {
+                                        let target = rev
+                                            .as_deref()
+                                            .or(r#ref.as_deref())
+                                            .unwrap_or("nixpkgs-unstable");
+                                        format!("https://github.com/NixOS/nixpkgs/archive/{target}.tar.gz")
+                                    }
+                                    "home-manager" => {
+                                        let target = rev
+                                            .as_deref()
+                                            .or(r#ref.as_deref())
+                                            .unwrap_or("master");
+                                        format!("https://github.com/nix-community/home-manager/archive/{target}.tar.gz")
+                                    }
+                                    "flake-utils" => {
+                                        let target = rev
+                                            .as_deref()
+                                            .or(r#ref.as_deref())
+                                            .unwrap_or("main");
+                                        format!("https://github.com/numtide/flake-utils/archive/{target}.tar.gz")
+                                    }
+                                    other => {
+                                        return Err(ErrorKind::Abort(format!(
+                                            "unknown indirect flake registry id '{other}'"
+                                        )));
+                                    }
+                                }
+                            }
+                        };
+                        let allow_lazy = expected_nar_hash.is_some();
+                        let resp = b
+                            .fetch_source(
+                                name,
+                                allow_lazy,
+                                FetchSpec::Tarball {
+                                    url,
+                                    expected_nar_hash,
+                                },
+                            )
+                            .map_err(io_err)?;
+                        let mut out_attrs: Vec<(NixString, Value)> = vec![(
+                            NixString::from("outPath"),
+                            store_path_string(resp.store_path),
+                        )];
+                        for (k, v) in resp.metadata {
+                            out_attrs.push((NixString::from(k), Value::from(v)));
+                        }
+                        if let Some(ref r) = rev {
+                            out_attrs.push((NixString::from("rev"), Value::from(r.as_str())));
+                            out_attrs.push((
+                                NixString::from("shortRev"),
+                                Value::from(&r[..r.len().min(7)]),
+                            ));
+                        }
+                        if let Some(lm) = opt_u64_attr(&co, &attrs, "lastModified").await? {
+                            out_attrs.push((
+                                NixString::from("lastModified"),
+                                Value::Integer(lm as i64),
+                            ));
+                        }
+                        if let Some(rc) = opt_u64_attr(&co, &attrs, "revCount").await? {
+                            out_attrs.push((
+                                NixString::from("revCount"),
+                                Value::Integer(rc as i64),
+                            ));
+                        }
+                        Ok(Value::attrs(NixAttrs::from_iter(out_attrs)))
+                    }
                     "tarball" | "file" => {
                         let url = opt_string_attr_opt(&co, &attrs, "url")
                             .await?
@@ -558,10 +669,14 @@ pub fn quenix_builtins(backend: GrpcGlueBackend) -> Vec<(&'static str, Value)> {
                             }
                         };
                         let resp = b.fetch_source(name, allow_lazy, spec).map_err(io_err)?;
-                        Ok(Value::attrs(NixAttrs::from_iter([(
+                        let mut out_attrs: Vec<(NixString, Value)> = vec![(
                             NixString::from("outPath"),
                             store_path_string(resp.store_path),
-                        )])))
+                        )];
+                        for (k, v) in resp.metadata {
+                            out_attrs.push((NixString::from(k), Value::from(v)));
+                        }
+                        Ok(Value::attrs(NixAttrs::from_iter(out_attrs)))
                     }
                     other => Err(ErrorKind::Abort(format!(
                         "builtins.fetchTree type '{other}' is not supported yet"
@@ -1464,38 +1579,367 @@ fn hash_reader(algo: HashAlgo, reader: &mut dyn Read) -> std::io::Result<String>
     }
 }
 
+async fn flake_ref_attrs_to_string(co: &GenCo, attrs: &NixAttrs) -> Result<String, ErrorKind> {
+    use nix_compat::flakeref::FlakeRef;
+
+    let ref_type = opt_string_attr_opt(co, attrs, "type")
+        .await?
+        .ok_or_else(|| ErrorKind::AttributeNotFound {
+            name: "type".to_string(),
+        })?;
+    let r#ref = opt_string_attr_opt(co, attrs, "ref").await?;
+    let rev = opt_string_attr_opt(co, attrs, "rev").await?;
+    let nar_hash = opt_string_attr_opt(co, attrs, "narHash").await?;
+    let last_modified = opt_u64_attr(co, attrs, "lastModified").await?;
+    let rev_count = opt_u64_attr(co, attrs, "revCount").await?;
+
+    let fref = match ref_type.as_str() {
+        "github" => FlakeRef::GitHub {
+            owner: opt_string_attr_opt(co, attrs, "owner").await?.unwrap_or_default(),
+            repo: opt_string_attr_opt(co, attrs, "repo").await?.unwrap_or_default(),
+            host: opt_string_attr_opt(co, attrs, "host").await?,
+            keytype: None,
+            public_key: None,
+            public_keys: None,
+            r#ref,
+            rev,
+        },
+        "gitlab" => FlakeRef::GitLab {
+            owner: opt_string_attr_opt(co, attrs, "owner").await?.unwrap_or_default(),
+            repo: opt_string_attr_opt(co, attrs, "repo").await?.unwrap_or_default(),
+            host: opt_string_attr_opt(co, attrs, "host").await?,
+            keytype: None,
+            public_key: None,
+            public_keys: None,
+            r#ref,
+            rev,
+        },
+        "sourcehut" => FlakeRef::SourceHut {
+            owner: opt_string_attr_opt(co, attrs, "owner").await?.unwrap_or_default(),
+            repo: opt_string_attr_opt(co, attrs, "repo").await?.unwrap_or_default(),
+            host: opt_string_attr_opt(co, attrs, "host").await?,
+            keytype: None,
+            public_key: None,
+            public_keys: None,
+            r#ref,
+            rev,
+        },
+        "path" => FlakeRef::Path {
+            path: PathBuf::from(opt_string_attr_opt(co, attrs, "path").await?.unwrap_or_default()),
+            rev,
+            nar_hash,
+            rev_count,
+            last_modified,
+        },
+        "indirect" => FlakeRef::Indirect {
+            id: opt_string_attr_opt(co, attrs, "id").await?.unwrap_or_default(),
+            r#ref,
+            rev,
+        },
+        "git" => {
+            let url_s = opt_string_attr_opt(co, attrs, "url").await?.unwrap_or_default();
+            let url = url::Url::parse(&url_s)
+                .map_err(|e| ErrorKind::Abort(format!("invalid git URL '{url_s}': {e}")))?;
+            FlakeRef::Git {
+                url,
+                r#ref,
+                rev,
+                keytype: None,
+                public_key: None,
+                public_keys: None,
+                shallow: opt_bool_attr(co, attrs, "shallow").await?,
+                submodules: opt_bool_attr(co, attrs, "submodules").await?,
+                export_ignore: opt_bool_attr(co, attrs, "exportIgnore").await?,
+                all_refs: opt_bool_attr(co, attrs, "allRefs").await?,
+                verify_commit: opt_bool_attr(co, attrs, "verifyCommit").await?,
+            }
+        }
+        "tarball" => {
+            let url_s = opt_string_attr_opt(co, attrs, "url").await?.unwrap_or_default();
+            let url = url::Url::parse(&url_s)
+                .map_err(|e| ErrorKind::Abort(format!("invalid tarball URL '{url_s}': {e}")))?;
+            FlakeRef::Tarball {
+                url,
+                nar_hash,
+                rev,
+                rev_count,
+                last_modified,
+            }
+        }
+        "file" => {
+            let url_s = opt_string_attr_opt(co, attrs, "url").await?.unwrap_or_default();
+            let url = url::Url::parse(&url_s)
+                .map_err(|e| ErrorKind::Abort(format!("invalid file URL '{url_s}': {e}")))?;
+            FlakeRef::File {
+                url,
+                nar_hash,
+                rev,
+                rev_count,
+                last_modified,
+            }
+        }
+        "hg" => FlakeRef::Mercurial { r#ref, rev },
+        _ => {
+            return Ok(opt_string_attr_opt(co, attrs, "url")
+                .await?
+                .unwrap_or_else(|| format!("{ref_type}:")));
+        }
+    };
+
+    let uri = fref.to_uri().to_string();
+    let normalized = uri
+        .strip_prefix("github://")
+        .map(|s| format!("github:{s}"))
+        .or_else(|| uri.strip_prefix("gitlab://").map(|s| format!("gitlab:{s}")))
+        .or_else(|| uri.strip_prefix("sourcehut://").map(|s| format!("sourcehut:{s}")))
+        .or_else(|| uri.strip_prefix("path://").map(|s| format!("path:{s}")))
+        .or_else(|| uri.strip_prefix("indirect://").map(ToString::to_string))
+        .unwrap_or(uri);
+    Ok(normalized)
+}
+
+async fn opt_u64_attr(co: &GenCo, attrs: &NixAttrs, key: &str) -> Result<Option<u64>, ErrorKind> {
+    match attrs.select(key) {
+        Some(v) => {
+            let forced = generators::request_force(co, v.clone()).await;
+            if matches!(forced, Value::Null) {
+                return Ok(None);
+            }
+            let i = forced.as_int()?;
+            Ok((i >= 0).then_some(i as u64))
+        }
+        None => Ok(None),
+    }
+}
+
 fn parse_flake_ref_pure(input: &str) -> Result<NixAttrs, ErrorKind> {
+    use nix_compat::flakeref::FlakeRef;
+    use std::str::FromStr;
+
+    // Handle bare local paths directly before calling `FlakeRef::from_str`.
+    if input.starts_with('/') || input.starts_with('.') {
+        return Ok(NixAttrs::from_iter([
+            (NixString::from("type"), Value::from("path")),
+            (NixString::from("path"), Value::from(input)),
+        ]));
+    }
+
+    // Handle bare registry IDs (e.g. `nixpkgs` or `nixpkgs/nixos-unstable`).
+    if !input.contains(':') {
+        let mut iter = input.splitn(2, '/');
+        let id = iter.next().unwrap_or(input);
+        let mut entries = vec![
+            (NixString::from("type"), Value::from("indirect")),
+            (NixString::from("id"), Value::from(id)),
+        ];
+        if let Some(r) = iter.next().filter(|s| !s.is_empty()) {
+            entries.push((NixString::from("ref"), Value::from(r)));
+        }
+        return Ok(NixAttrs::from_iter(entries));
+    }
+
+    let parsed = FlakeRef::from_str(input)
+        .map_err(|e| ErrorKind::Abort(format!("invalid flake reference '{input}': {e}")))?;
+
     let mut entries = Vec::new();
-    if let Ok(parsed) = url::Url::parse(input) {
-        let scheme = parsed.scheme();
-        if scheme == "github" || scheme == "gitlab" || scheme == "sourcehut" {
-            entries.push((NixString::from("type"), Value::from(scheme)));
-            let mut segs = parsed.path().trim_matches('/').split('/');
-            if let Some(owner) = segs.next().filter(|s| !s.is_empty()) {
-                entries.push((NixString::from("owner"), Value::from(owner)));
+    match parsed {
+        FlakeRef::GitHub {
+            owner,
+            repo,
+            host,
+            r#ref,
+            rev,
+            ..
+        } => {
+            entries.push((NixString::from("type"), Value::from("github")));
+            entries.push((NixString::from("owner"), Value::from(owner)));
+            entries.push((NixString::from("repo"), Value::from(repo)));
+            if let Some(h) = host {
+                entries.push((NixString::from("host"), Value::from(h)));
             }
-            if let Some(repo) = segs.next().filter(|s| !s.is_empty()) {
-                entries.push((NixString::from("repo"), Value::from(repo)));
-            }
-            if let Some(r) = segs.next().filter(|s| !s.is_empty()) {
+            if let Some(r) = r#ref {
                 entries.push((NixString::from("ref"), Value::from(r)));
             }
-        } else if scheme == "path" {
+            if let Some(r) = rev {
+                entries.push((NixString::from("rev"), Value::from(r)));
+            }
+        }
+        FlakeRef::GitLab {
+            owner,
+            repo,
+            host,
+            r#ref,
+            rev,
+            ..
+        } => {
+            entries.push((NixString::from("type"), Value::from("gitlab")));
+            entries.push((NixString::from("owner"), Value::from(owner)));
+            entries.push((NixString::from("repo"), Value::from(repo)));
+            if let Some(h) = host {
+                entries.push((NixString::from("host"), Value::from(h)));
+            }
+            if let Some(r) = r#ref {
+                entries.push((NixString::from("ref"), Value::from(r)));
+            }
+            if let Some(r) = rev {
+                entries.push((NixString::from("rev"), Value::from(r)));
+            }
+        }
+        FlakeRef::SourceHut {
+            owner,
+            repo,
+            host,
+            r#ref,
+            rev,
+            ..
+        } => {
+            entries.push((NixString::from("type"), Value::from("sourcehut")));
+            entries.push((NixString::from("owner"), Value::from(owner)));
+            entries.push((NixString::from("repo"), Value::from(repo)));
+            if let Some(h) = host {
+                entries.push((NixString::from("host"), Value::from(h)));
+            }
+            if let Some(r) = r#ref {
+                entries.push((NixString::from("ref"), Value::from(r)));
+            }
+            if let Some(r) = rev {
+                entries.push((NixString::from("rev"), Value::from(r)));
+            }
+        }
+        FlakeRef::Path {
+            path,
+            rev,
+            nar_hash,
+            rev_count,
+            last_modified,
+        } => {
             entries.push((NixString::from("type"), Value::from("path")));
-            entries.push((NixString::from("path"), Value::from(parsed.path())));
-        } else {
-            entries.push((NixString::from("type"), Value::from(scheme)));
-            entries.push((NixString::from("url"), Value::from(input)));
+            entries.push((
+                NixString::from("path"),
+                Value::from(path.to_string_lossy().to_string()),
+            ));
+            if let Some(r) = rev {
+                entries.push((NixString::from("rev"), Value::from(r)));
+            }
+            if let Some(h) = nar_hash {
+                entries.push((NixString::from("narHash"), Value::from(h)));
+            }
+            if let Some(rc) = rev_count {
+                entries.push((NixString::from("revCount"), Value::Integer(rc as i64)));
+            }
+            if let Some(lm) = last_modified {
+                entries.push((NixString::from("lastModified"), Value::Integer(lm as i64)));
+            }
         }
-        for (k, v) in parsed.query_pairs() {
-            entries.push((NixString::from(k.as_ref()), Value::from(v.as_ref())));
+        FlakeRef::Git {
+            url,
+            r#ref,
+            rev,
+            shallow,
+            submodules,
+            export_ignore,
+            all_refs,
+            verify_commit,
+            ..
+        } => {
+            let mut clean = url.clone();
+            clean.set_query(None);
+            entries.push((NixString::from("type"), Value::from("git")));
+            entries.push((NixString::from("url"), Value::from(clean.to_string())));
+            if let Some(r) = r#ref {
+                entries.push((NixString::from("ref"), Value::from(r)));
+            }
+            if let Some(r) = rev {
+                entries.push((NixString::from("rev"), Value::from(r)));
+            }
+            if shallow {
+                entries.push((NixString::from("shallow"), Value::Bool(true)));
+            }
+            if submodules {
+                entries.push((NixString::from("submodules"), Value::Bool(true)));
+            }
+            if export_ignore {
+                entries.push((NixString::from("exportIgnore"), Value::Bool(true)));
+            }
+            if all_refs {
+                entries.push((NixString::from("allRefs"), Value::Bool(true)));
+            }
+            if verify_commit {
+                entries.push((NixString::from("verifyCommit"), Value::Bool(true)));
+            }
         }
-    } else if input.starts_with('/') || input.starts_with('.') {
-        entries.push((NixString::from("type"), Value::from("path")));
-        entries.push((NixString::from("path"), Value::from(input)));
-    } else {
-        entries.push((NixString::from("type"), Value::from("indirect")));
-        entries.push((NixString::from("id"), Value::from(input)));
+        FlakeRef::Tarball {
+            url,
+            nar_hash,
+            rev,
+            rev_count,
+            last_modified,
+        } => {
+            let mut clean = url.clone();
+            clean.set_query(None);
+            entries.push((NixString::from("type"), Value::from("tarball")));
+            entries.push((NixString::from("url"), Value::from(clean.to_string())));
+            if let Some(r) = rev {
+                entries.push((NixString::from("rev"), Value::from(r)));
+            }
+            if let Some(h) = nar_hash {
+                entries.push((NixString::from("narHash"), Value::from(h)));
+            }
+            if let Some(rc) = rev_count {
+                entries.push((NixString::from("revCount"), Value::Integer(rc as i64)));
+            }
+            if let Some(lm) = last_modified {
+                entries.push((NixString::from("lastModified"), Value::Integer(lm as i64)));
+            }
+        }
+        FlakeRef::File {
+            url,
+            nar_hash,
+            rev,
+            rev_count,
+            last_modified,
+        } => {
+            let mut clean = url.clone();
+            clean.set_query(None);
+            entries.push((NixString::from("type"), Value::from("file")));
+            entries.push((NixString::from("url"), Value::from(clean.to_string())));
+            if let Some(r) = rev {
+                entries.push((NixString::from("rev"), Value::from(r)));
+            }
+            if let Some(h) = nar_hash {
+                entries.push((NixString::from("narHash"), Value::from(h)));
+            }
+            if let Some(rc) = rev_count {
+                entries.push((NixString::from("revCount"), Value::Integer(rc as i64)));
+            }
+            if let Some(lm) = last_modified {
+                entries.push((NixString::from("lastModified"), Value::Integer(lm as i64)));
+            }
+        }
+        FlakeRef::Indirect { id, r#ref, rev } => {
+            entries.push((NixString::from("type"), Value::from("indirect")));
+            entries.push((NixString::from("id"), Value::from(id)));
+            if let Some(r) = r#ref {
+                entries.push((NixString::from("ref"), Value::from(r)));
+            }
+            if let Some(r) = rev {
+                entries.push((NixString::from("rev"), Value::from(r)));
+            }
+        }
+        FlakeRef::Mercurial { r#ref, rev } => {
+            entries.push((NixString::from("type"), Value::from("hg")));
+            if let Some(r) = r#ref {
+                entries.push((NixString::from("ref"), Value::from(r)));
+            }
+            if let Some(r) = rev {
+                entries.push((NixString::from("rev"), Value::from(r)));
+            }
+        }
+        other => {
+            return Err(ErrorKind::Abort(format!(
+                "unsupported flake reference variant: {other:?}"
+            )));
+        }
     }
 
     Ok(NixAttrs::from_iter(entries))
