@@ -17,12 +17,20 @@
 
 mod bridge;
 mod globals;
+pub mod ts;
 
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::{Arc, Once};
 
 use quenix_eval_client::GrpcEvalIO;
+pub use ts::{is_ts_extension, strip_typescript};
+
+/// Strict ambient TypeScript definitions for the Tyvix runtime (`tyvix.d.ts`).
+pub const TYVIX_DTS: &str = include_str!("../tyvix.d.ts");
+
+/// Strict `tsconfig.json` preset for Tyvix projects.
+pub const TYVIX_TSCONFIG: &str = include_str!("../tsconfig.json");
 
 pub(crate) const MAX_CONVERT_DEPTH: usize = 24;
 const STATE_SLOT: u32 = 0;
@@ -36,6 +44,7 @@ pub type ProgressCallback = Arc<dyn Fn(&str) + Send + Sync>;
 pub struct EvalOptions {
     pub base_dir: Option<PathBuf>,
     pub json_output: bool,
+    pub typescript: bool,
     pub on_progress: Option<ProgressCallback>,
 }
 
@@ -124,13 +133,35 @@ pub fn eval_js(
     )
 }
 
-/// Evaluate JavaScript with live progress reporting and optional JSON serialization.
+/// Evaluate a TypeScript script/expression by stripping TS types before running in V8.
+pub fn eval_ts(
+    eval_io: GrpcEvalIO,
+    code: &str,
+    base_dir: Option<PathBuf>,
+) -> Result<String, String> {
+    eval_js_with_options(
+        eval_io,
+        code,
+        EvalOptions {
+            base_dir,
+            typescript: true,
+            ..Default::default()
+        },
+    )
+}
+
+/// Evaluate JavaScript or TypeScript with live progress reporting and optional JSON serialization.
 pub fn eval_js_with_options(
     eval_io: GrpcEvalIO,
     code: &str,
     opts: EvalOptions,
 ) -> Result<String, String> {
     ensure_v8_initialized();
+    let executable = if opts.typescript {
+        strip_typescript(code)
+    } else {
+        code.to_string()
+    };
 
     let state = Box::new(RuntimeState {
         eval_io,
@@ -150,7 +181,7 @@ pub fn eval_js_with_options(
 
         globals::install_globals(scope, context)?;
 
-        let source = v8::String::new(scope, code)
+        let source = v8::String::new(scope, &executable)
             .ok_or_else(|| "failed to allocate JS source string".to_string())?;
         let script = v8::Script::compile(scope, source, None)
             .ok_or_else(|| "JavaScript compilation failed".to_string())?;

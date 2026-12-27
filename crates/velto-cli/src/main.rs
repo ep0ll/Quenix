@@ -8,13 +8,16 @@ use console::style;
 use hyper_util::rt::TokioIo;
 use indicatif::{ProgressBar, ProgressStyle};
 use quenix_eval_client::{GrpcEvalIO, SessionContext};
-use tyvix::{EvalOptions, ProgressCallback, eval_js_with_options};
 use quenix_proto::eval::v1::eval_bridge_client::EvalBridgeClient;
 use quenix_proto::eval::v1::{CloseSessionRequest, CreateSessionRequest, PingRequest};
 use tokio::net::UnixStream;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tower::service_fn;
 use tracing_subscriber::EnvFilter;
+use tyvix::{
+    EvalOptions, ProgressCallback, TYVIX_DTS, TYVIX_TSCONFIG, eval_js_with_options,
+    is_ts_extension,
+};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -24,15 +27,27 @@ use tracing_subscriber::EnvFilter;
 )]
 struct Cli {
     /// gRPC endpoint of `quenixd` (`http://...`, `unix:///path.sock`, or `/path.sock`).
-    #[arg(long, env = "QUENIX_DAEMON_ADDR")]
+    #[arg(long, env = "QUENIX_DAEMON_ADDR", default_value = "")]
     daemon_addr: String,
 
-    /// Inline JavaScript expression or script to execute.
+    /// Inline Tyvix (TypeScript/JavaScript) expression or script to execute.
     #[arg(long, short = 'e', conflicts_with = "file")]
     expr: Option<String>,
 
-    /// Path to a JavaScript file to execute.
+    /// Path to a `.ts`, `.mts`, `.js`, or `.mjs` file to execute.
     file: Option<PathBuf>,
+
+    /// Strip TypeScript type annotations for inline `-e` expressions (automatic for `.ts` files).
+    #[arg(long)]
+    ts: bool,
+
+    /// Print strict `tyvix.d.ts` definitions to stdout and exit.
+    #[arg(long)]
+    emit_types: bool,
+
+    /// Write strict `tyvix.d.ts` and `tsconfig.json` into the current directory and exit.
+    #[arg(long)]
+    init_ts: bool,
 
     /// Enable pure Nix evaluation mode in the daemon session.
     #[arg(long)]
@@ -97,6 +112,28 @@ fn make_spinner(enabled: bool, initial: &str) -> Option<ProgressBar> {
 async fn main() {
     let cli = Cli::parse();
 
+    if cli.emit_types {
+        print!("{TYVIX_DTS}");
+        return;
+    }
+    if cli.init_ts {
+        if let Err(e) = std::fs::write("tyvix.d.ts", TYVIX_DTS)
+            .and_then(|()| std::fs::write("tsconfig.json", TYVIX_TSCONFIG))
+        {
+            eprintln!("error: failed to write TypeScript files: {e}");
+            std::process::exit(1);
+        }
+        eprintln!(
+            "{} wrote tyvix.d.ts and strict tsconfig.json",
+            style("✓").green().bold()
+        );
+        return;
+    }
+    if cli.daemon_addr.is_empty() {
+        eprintln!("error: set --daemon-addr or QUENIX_DAEMON_ADDR");
+        std::process::exit(1);
+    }
+
     let default_level = if cli.verbose { "debug" } else { "warn" };
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
     tracing_subscriber::fmt()
@@ -132,8 +169,8 @@ async fn run(
     spinner: Option<ProgressBar>,
     started: Instant,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (code, base_dir) = match (cli.expr, cli.file) {
-        (Some(expr), None) => (expr, std::env::current_dir().ok()),
+    let (code, base_dir, typescript) = match (cli.expr, cli.file) {
+        (Some(expr), None) => (expr, std::env::current_dir().ok(), cli.ts),
         (None, Some(path)) => {
             let abs = if path.is_absolute() {
                 path
@@ -141,11 +178,12 @@ async fn run(
                 std::env::current_dir()?.join(path)
             };
             let canon = std::fs::canonicalize(&abs).unwrap_or(abs);
+            let is_ts = cli.ts || is_ts_extension(&canon);
             let src = std::fs::read_to_string(&canon)?;
             let dir = canon.parent().map(PathBuf::from);
-            (src, dir)
+            (src, dir, is_ts)
         }
-        (None, None) => return Err("provide either -e <JS> or a <FILE> path".into()),
+        (None, None) => return Err("provide either -e <EXPR> or a <FILE> path".into()),
         (Some(_), Some(_)) => unreachable!("clap conflicts_with handles this"),
     };
 
@@ -206,6 +244,7 @@ async fn run(
             EvalOptions {
                 base_dir,
                 json_output,
+                typescript,
                 on_progress,
             },
         )

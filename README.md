@@ -240,14 +240,17 @@ Quenix implements all **104 Nix 2.3 builtins** plus common post-2.3 builtins:
 Quenix/
 ├── Cargo.toml                  # Workspace manifest
 ├── crates/
-│   ├── quenix-proto/           # Shared protobuf types & capability constants
-│   ├── quenix-eval-client/     # gRPC eval client & custom builtins
-│   ├── quenix-eval/            # CLI evaluator binary
-│   └── quenixd/                # gRPC daemon binary
+│   ├── quenix-proto/           # Shared protobuf types & capability constants (README)
+│   ├── quenix-eval-client/     # Sandboxed gRPC eval client & custom builtins (README)
+│   ├── quenix-flake/           # Sandboxed Nix Flakes parser, lock & eval (README)
+│   ├── quenix-eval/            # Nix CLI evaluator binary (README)
+│   ├── quenixd/                # Privileged gRPC daemon binary (README)
+│   ├── tyvix/                  # Strictly typed TS/JS frontend on V8 (README)
+│   └── velto-cli/              # Velto CLI binary for Tyvix scripts (README)
 ├── proto/
 │   └── quenix/eval/v1/         # eval_bridge.proto definition
 ├── deps/
-│   └── snix/                   # Upstream Snix submodule (unmodified)
+│   └── snix/                   # Upstream Snix submodule
 ├── scripts/
 │   ├── install.sh              # Source / release installer
 │   └── uninstall.sh            # Uninstaller
@@ -256,6 +259,16 @@ Quenix/
     ├── launchd/                # macOS launchd plist
     └── systemd/                # Linux systemd unit
 ```
+
+### Crate Guides
+
+- [`quenix-proto`](crates/quenix-proto/README.md) — generated protobuf/gRPC wire types and capabilities
+- [`quenix-eval-client`](crates/quenix-eval-client/README.md) — sandboxed `snix-eval` gRPC client library
+- [`quenix-flake`](crates/quenix-flake/README.md) — sandboxed Nix Flakes parsing, locking, and evaluation
+- [`quenix-eval`](crates/quenix-eval/README.md) — Nix CLI (`eval`, `build`, `shell`, `run`, `install`, `flake`, `profile`, `store`, `castore`, `derivation`)
+- [`quenixd`](crates/quenixd/README.md) — privileged store, fetch, substitution, and build daemon
+- [`tyvix`](crates/tyvix/README.md) — strictly typed TypeScript/JavaScript Nix frontend backed by V8
+- [`velto-cli`](crates/velto-cli/README.md) — `velto` CLI for running Tyvix scripts and inline expressions
 
 ## Development & Testing
 
