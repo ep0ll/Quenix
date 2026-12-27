@@ -1,11 +1,12 @@
 mod sandbox;
 
 use std::collections::BTreeMap;
-use std::io::{IsTerminal, Read};
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use clap::{Parser, Subcommand};
 use hyper_util::rt::TokioIo;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
@@ -14,16 +15,19 @@ use quenix_flake::{
     Installable, OutputKind, ParsedFlakeRef, build_flake_eval_expr, local_metadata_json,
     read_local_flake,
 };
-use quenix_proto::common::v1::{OperationStage, StorePathInfo};
+use quenix_proto::common::v1::{
+    FileType as ProtoFileType, HashAlgo, OperationStage, StorePathInfo, hash_digest,
+};
 use quenix_proto::control::v1::control_client::ControlClient;
 use quenix_proto::control::v1::{
-    DiskUsageRequest, IndirectRootRequest, InfoRequest, PruneRequest,
-    QueryDerivationOutputMapRequest, QueryMissingRequest, QueryPathInfoRequest, RootRequest,
+    DiskUsageRequest, IndirectRootRequest, InfoRequest, NarFromPathRequest, PruneRequest,
+    QueryDerivationOutputMapRequest, QueryMissingRequest, QueryPathFromHashPartRequest,
+    QueryPathInfoRequest, RootRequest,
 };
 use quenix_proto::eval::v1::eval_bridge_client::EvalBridgeClient;
 use quenix_proto::eval::v1::{
-    CloseSessionRequest, CreateSessionRequest, PingRequest, RealizeStorePathsRequest,
-    realize_update,
+    CloseSessionRequest, CreateSessionRequest, HashFileRequest, ImportPathRequest,
+    OpenFileRequest, PathRequest, PingRequest, RealizeStorePathsRequest, realize_update,
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::UnixStream;
@@ -274,6 +278,11 @@ enum Commands {
         #[command(subcommand)]
         action: StoreAction,
     },
+    /// Inspect castore / store trees, files, and hashes via `quenixd`.
+    Castore {
+        #[command(subcommand)]
+        action: CastoreAction,
+    },
     /// Inspect derivations registered with `quenixd`.
     Derivation {
         #[command(subcommand)]
@@ -352,10 +361,37 @@ enum ProfileAction {
 
 #[derive(Subcommand, Debug)]
 enum StoreAction {
+    /// Ping `quenixd` over gRPC / Unix socket.
+    Ping,
     /// Show daemon version, store directory, backends, and capabilities.
     Info,
     /// Query metadata for a store path.
     PathInfo { store_path: String },
+    /// Look up a full store path from its 32-char nixbase32 hash part.
+    PathFromHash { hash_part: String },
+    /// List directory entries inside a store or allowed path via `quenixd`.
+    Ls { path: String },
+    /// Stream file contents from a store or allowed path to stdout via `quenixd`.
+    Cat { path: String },
+    /// Show file type, size, and executable flag via `quenixd`.
+    Stat { path: String },
+    /// Import a local file or directory into the `quenixd` store.
+    Add {
+        path: PathBuf,
+        /// Optional store path name override.
+        #[arg(long)]
+        name: Option<String>,
+        /// Import as a flat file instead of a recursive NAR.
+        #[arg(long)]
+        flat: bool,
+    },
+    /// Stream a store path's NAR archive from `quenixd` to stdout or a file.
+    Nar {
+        store_path: String,
+        /// Write NAR bytes to this file instead of stdout.
+        #[arg(long, short = 'o')]
+        out: Option<PathBuf>,
+    },
     /// Check which store paths are missing vs. cached/buildable.
     Missing { store_paths: Vec<String> },
     /// Show store disk usage records.
@@ -367,6 +403,23 @@ enum StoreAction {
     Gc,
     /// Register a temporary GC root for a store path.
     AddRoot { store_path: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum CastoreAction {
+    /// List directory entries via `quenixd`.
+    Ls { path: String },
+    /// Stream file contents to stdout via `quenixd`.
+    Cat { path: String },
+    /// Show file metadata via `quenixd`.
+    Stat { path: String },
+    /// Compute a cryptographic hash of a file on `quenixd`.
+    Hash {
+        path: String,
+        /// Hash algorithm (sha256, sha512, sha1, md5, blake3).
+        #[arg(long, default_value = "sha256")]
+        algo: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1567,8 +1620,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         },
         Some(Commands::Store { action }) => {
+            if let StoreAction::Add { ref path, .. } = action {
+                let abs = if path.is_absolute() {
+                    path.clone()
+                } else if let Ok(cwd) = std::env::current_dir() {
+                    cwd.join(path)
+                } else {
+                    path.clone()
+                };
+                let canon = std::fs::canonicalize(&abs).unwrap_or(abs);
+                ensure_allowed_root(&mut allowed_roots, &canon);
+            }
             let mut sess = SessionGuard::open(daemon_addr, cli.pure, allowed_roots).await?;
             match action {
+                StoreAction::Ping => {
+                    let pong = sess.eval_client.ping(PingRequest {}).await?.into_inner();
+                    if let Some(info) = pong.server_info {
+                        println!(
+                            "pong (quenixd {}, store_dir={})",
+                            info.version, info.store_dir
+                        );
+                    } else {
+                        println!("pong");
+                    }
+                }
                 StoreAction::Info => {
                     let resp = sess.ctrl_client.info(InfoRequest {}).await?.into_inner();
                     if let Some(info) = resp.server_info {
@@ -1598,6 +1673,69 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         println!("ca: {}", info.ca);
                         println!("references: {}", info.references.join(" "));
                     }
+                }
+                StoreAction::PathFromHash { hash_part } => {
+                    let resp = sess
+                        .ctrl_client
+                        .query_path_from_hash_part(QueryPathFromHashPartRequest {
+                            hash_part,
+                            raw_digest: Bytes::new(),
+                        })
+                        .await?
+                        .into_inner();
+                    if !resp.found {
+                        println!("not found");
+                    } else if let Some(info) = resp.info {
+                        println!("{}", info.store_path);
+                    }
+                }
+                StoreAction::Ls { path } => {
+                    remote_ls(&mut sess, &path).await?;
+                }
+                StoreAction::Cat { path } => {
+                    remote_cat(&mut sess, &path).await?;
+                }
+                StoreAction::Stat { path } => {
+                    remote_stat(&mut sess, &path).await?;
+                }
+                StoreAction::Add { path, name, flat } => {
+                    let abs = if path.is_absolute() {
+                        path
+                    } else if let Ok(cwd) = std::env::current_dir() {
+                        cwd.join(path)
+                    } else {
+                        path
+                    };
+                    let canon = std::fs::canonicalize(&abs).unwrap_or(abs);
+                    let info = sess
+                        .eval_client
+                        .import_path(ImportPathRequest {
+                            session_id: sess.session_id.clone(),
+                            path: Bytes::copy_from_slice(canon.to_string_lossy().as_bytes()),
+                            name: name
+                                .map(|n| Bytes::copy_from_slice(n.as_bytes()))
+                                .unwrap_or_default(),
+                            recursive: !flat,
+                            expected_hash: None,
+                        })
+                        .await?
+                        .into_inner();
+                    println!("{}", info.store_path);
+                }
+                StoreAction::Nar { store_path, out } => {
+                    let mut stream = sess
+                        .ctrl_client
+                        .nar_from_path(NarFromPathRequest { store_path })
+                        .await?
+                        .into_inner();
+                    let mut writer: Box<dyn Write> = match out {
+                        Some(p) => Box::new(std::fs::File::create(p)?),
+                        None => Box::new(std::io::stdout().lock()),
+                    };
+                    while let Some(msg) = stream.message().await? {
+                        writer.write_all(&msg.data)?;
+                    }
+                    writer.flush()?;
                 }
                 StoreAction::Missing { store_paths } => {
                     let resp = sess
@@ -1652,6 +1790,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             sess.close().await;
         }
+        Some(Commands::Castore { action }) => {
+            let mut sess = SessionGuard::open(daemon_addr, cli.pure, allowed_roots).await?;
+            match action {
+                CastoreAction::Ls { path } => remote_ls(&mut sess, &path).await?,
+                CastoreAction::Cat { path } => remote_cat(&mut sess, &path).await?,
+                CastoreAction::Stat { path } => remote_stat(&mut sess, &path).await?,
+                CastoreAction::Hash { path, algo } => {
+                    remote_hash(&mut sess, &path, &algo).await?;
+                }
+            }
+            sess.close().await;
+        }
         Some(Commands::Derivation { action }) => match action {
             DerivationAction::Show { expr, file } => {
                 let mut sess = SessionGuard::open(daemon_addr, cli.pure, allowed_roots).await?;
@@ -1675,5 +1825,119 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     }
 
+    Ok(())
+}
+
+fn format_proto_file_type(ft: i32) -> &'static str {
+    match ProtoFileType::try_from(ft).unwrap_or(ProtoFileType::Unknown) {
+        ProtoFileType::Regular => "regular",
+        ProtoFileType::Directory => "directory",
+        ProtoFileType::Symlink => "symlink",
+        ProtoFileType::Unknown | ProtoFileType::Unspecified => "unknown",
+    }
+}
+
+fn parse_hash_algo(s: &str) -> Result<HashAlgo, Box<dyn std::error::Error>> {
+    match s.to_ascii_lowercase().as_str() {
+        "sha256" => Ok(HashAlgo::Sha256),
+        "sha512" => Ok(HashAlgo::Sha512),
+        "sha1" => Ok(HashAlgo::Sha1),
+        "md5" => Ok(HashAlgo::Md5),
+        "blake3" => Ok(HashAlgo::Blake3),
+        other => Err(format!(
+            "unsupported hash algorithm '{other}' (expected sha256, sha512, sha1, md5, or blake3)"
+        )
+        .into()),
+    }
+}
+
+async fn remote_ls(sess: &mut SessionGuard, path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let resp = sess
+        .eval_client
+        .read_dir(PathRequest {
+            session_id: sess.session_id.clone(),
+            path: Bytes::copy_from_slice(path.as_bytes()),
+            realize_if_needed: false,
+            handle: String::new(),
+        })
+        .await?
+        .into_inner();
+    let mut entries = resp.entries;
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    for entry in entries {
+        let name = String::from_utf8_lossy(&entry.name);
+        println!("{}\t{name}", format_proto_file_type(entry.file_type));
+    }
+    Ok(())
+}
+
+async fn remote_cat(sess: &mut SessionGuard, path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let mut stream = sess
+        .eval_client
+        .open_file(OpenFileRequest {
+            session_id: sess.session_id.clone(),
+            path: Bytes::copy_from_slice(path.as_bytes()),
+            offset: 0,
+            length: 0,
+            realize_if_needed: false,
+            handle: String::new(),
+        })
+        .await?
+        .into_inner();
+    let mut stdout = std::io::stdout().lock();
+    while let Some(chunk) = stream.message().await? {
+        stdout.write_all(&chunk.data)?;
+    }
+    stdout.flush()?;
+    Ok(())
+}
+
+async fn remote_stat(sess: &mut SessionGuard, path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let resp = sess
+        .eval_client
+        .stat_file(PathRequest {
+            session_id: sess.session_id.clone(),
+            path: Bytes::copy_from_slice(path.as_bytes()),
+            realize_if_needed: false,
+            handle: String::new(),
+        })
+        .await?
+        .into_inner();
+    if !resp.exists {
+        println!("not found");
+    } else if let Some(meta) = resp.meta {
+        println!("path: {path}");
+        println!("type: {}", format_proto_file_type(meta.file_type));
+        println!("size: {}", meta.size);
+        println!("executable: {}", meta.executable);
+    }
+    Ok(())
+}
+
+async fn remote_hash(
+    sess: &mut SessionGuard,
+    path: &str,
+    algo_str: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let algo = parse_hash_algo(algo_str)?;
+    let resp = sess
+        .eval_client
+        .hash_file(HashFileRequest {
+            session_id: sess.session_id.clone(),
+            path: Bytes::copy_from_slice(path.as_bytes()),
+            algo: algo as i32,
+            realize_if_needed: false,
+        })
+        .await?
+        .into_inner();
+    match resp.digest.and_then(|d| d.format) {
+        Some(hash_digest::Format::Raw(raw)) => {
+            println!("{}:{}", algo_str.to_ascii_lowercase(), data_encoding::HEXLOWER.encode(&raw));
+        }
+        Some(hash_digest::Format::Encoded(encoded)) => {
+            println!("{encoded}");
+        }
+        None => return Err("daemon returned empty hash digest".into()),
+    }
     Ok(())
 }

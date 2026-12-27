@@ -215,6 +215,73 @@ async fn get_nar_response_with_retry(nar_url: &Url) -> Result<reqwest::Response,
     Err(last_err)
 }
 
+/// Scans `store_dir` for an existing entry matching the nixbase32 encoding of `digest`.
+/// Returns the parsed `StorePath` if found on disk.
+pub fn find_store_path_by_digest_on_disk(store_dir: &str, digest: &[u8; 20]) -> Option<StorePath> {
+    let prefix = format!("{}-", nixbase32::encode(digest));
+    let dir = std::fs::read_dir(store_dir.trim_end_matches('/')).ok()?;
+    for entry in dir.flatten() {
+        let name = entry.file_name();
+        let name_bytes = name.as_bytes();
+        if name_bytes.starts_with(prefix.as_bytes())
+            && let Ok(sp) = StorePath::from_bytes(name_bytes)
+            && sp.digest() == digest
+        {
+            return Some(sp);
+        }
+    }
+    None
+}
+
+/// If `sp` exists on disk under `store_dir`, ingests it into castore and persists its
+/// `PathInfo` without hitting any HTTP substituter.
+pub async fn adopt_local_store_path(
+    services: &DaemonServices,
+    store_dir: &str,
+    sp: &StorePath,
+) -> Result<Option<PathInfo>, String> {
+    let disk_path = Path::new(store_dir.trim_end_matches('/')).join(sp.to_string());
+    if !disk_path.exists() {
+        return Ok(None);
+    }
+    let sp_abs = sp.to_absolute_path();
+    tracing::info!(store_path = %sp_abs, "adopting existing store path from disk");
+    let node = snix_castore::import::fs::ingest_path(
+        services.blob_engine.clone(),
+        services.directory_service.clone(),
+        &disk_path,
+        None::<&snix_castore::refscan::ReferenceScanner<Vec<u8>>>,
+    )
+    .await
+    .map_err(|e| {
+        format!(
+            "failed to ingest existing store path {}: {e}",
+            disk_path.display()
+        )
+    })?;
+    let (nar_size, nar_sha256) = services
+        .nar_calculation_service
+        .calculate_nar(&node)
+        .await
+        .map_err(|e| format!("failed to calculate NAR for {}: {e}", disk_path.display()))?;
+    let info = PathInfo {
+        store_path: sp.clone(),
+        node,
+        references: Vec::new(),
+        nar_size,
+        nar_sha256,
+        signatures: Vec::new(),
+        deriver: None,
+        ca: None,
+    };
+    services
+        .path_info_service
+        .put(info.clone())
+        .await
+        .map_err(|e| format!("failed to store PathInfo: {e}"))?;
+    Ok(Some(info))
+}
+
 /// Attempts to satisfy `store_path` by checking:
 /// 1. `services.path_info_service` (already cached in daemon)
 /// 2. Already present on disk under `store_dir` (e.g. from C++ Nix)

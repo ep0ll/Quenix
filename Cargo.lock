@@ -3323,7 +3323,9 @@ dependencies = [
 name = "quenix-eval"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "clap",
+ "data-encoding",
  "hyper-util",
  "indicatif 0.17.11",
  "landlock",

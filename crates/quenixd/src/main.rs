@@ -213,6 +213,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::fs::create_dir_all(parent)?;
         }
         let uds = tokio::net::UnixListener::bind(&sock_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o666));
+        }
         let uds_stream = tokio_stream::wrappers::UnixListenerStream::new(uds);
         tracing::info!(socket = %sock_path.display(), "starting quenixd gRPC server on Unix socket");
         Server::builder()

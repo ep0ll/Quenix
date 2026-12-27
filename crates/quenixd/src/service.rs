@@ -2279,13 +2279,18 @@ impl Control for QuenixService {
             )));
         }
 
-        let path_info = self
-            .sessions
-            .services()
+        let services = self.sessions.services();
+        let mut path_info = services
             .path_info_service
             .get(*sp.digest())
             .await
             .map_err(|e| Status::internal(format!("path_info lookup failed: {e}")))?;
+
+        if path_info.is_none() {
+            path_info = crate::substituter::adopt_local_store_path(services, &self.store_dir, &sp)
+                .await
+                .map_err(|e| Status::internal(format!("on-disk adoption failed: {e}")))?;
+        }
 
         match path_info {
             Some(info) if info.store_path.name() == sp.name() => {
@@ -2321,13 +2326,21 @@ impl Control for QuenixService {
             ));
         };
 
-        let path_info = self
-            .sessions
-            .services()
+        let services = self.sessions.services();
+        let mut path_info = services
             .path_info_service
             .get(digest)
             .await
             .map_err(|e| Status::internal(format!("path_info lookup failed: {e}")))?;
+
+        if path_info.is_none()
+            && let Some(sp) =
+                crate::substituter::find_store_path_by_digest_on_disk(&self.store_dir, &digest)
+        {
+            path_info = crate::substituter::adopt_local_store_path(services, &self.store_dir, &sp)
+                .await
+                .map_err(|e| Status::internal(format!("on-disk adoption failed: {e}")))?;
+        }
 
         match path_info {
             Some(info) => Ok(Response::new(QueryPathInfoResponse {
@@ -2549,11 +2562,19 @@ impl Control for QuenixService {
         }
 
         let services = self.sessions.services();
-        let path_info = services
+        let mut path_info = services
             .path_info_service
             .get(*sp.digest())
             .await
-            .map_err(|e| Status::internal(format!("path_info lookup failed: {e}")))?
+            .map_err(|e| Status::internal(format!("path_info lookup failed: {e}")))?;
+
+        if path_info.is_none() {
+            path_info = crate::substituter::adopt_local_store_path(services, &self.store_dir, &sp)
+                .await
+                .map_err(|e| Status::internal(format!("on-disk adoption failed: {e}")))?;
+        }
+
+        let path_info = path_info
             .filter(|info| info.store_path.name() == sp.name())
             .ok_or_else(|| Status::not_found(format!("unknown store path: {raw_path}")))?;
 
