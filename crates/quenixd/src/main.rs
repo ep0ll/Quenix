@@ -1,4 +1,5 @@
 mod errors;
+mod local_builder;
 mod policy;
 mod service;
 mod session;
@@ -51,7 +52,7 @@ struct Cli {
     #[arg(long, env = "QUENIXD_PATH_INFO_SERVICE_ADDR", default_value = "redb+memory:")]
     path_info_service_addr: Url,
 
-    /// snix-build BuildService address (e.g. `dummy:`, `oci:/path`, `bwrap:/path`, `grpc+http://...`).
+    /// snix-build BuildService address (e.g. `local:/tmp/quenix-builds`, `dummy:`, `oci:/path`, `bwrap:/path`, `grpc+http://...`).
     #[arg(long, env = "QUENIXD_BUILD_SERVICE_ADDR", default_value = "dummy:")]
     build_service_addr: String,
 
@@ -100,13 +101,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await
             .map_err(|e| format!("failed to construct store services: {e}"))?;
 
-    let build_service = buildservice::from_addr(
-        &cli.build_service_addr,
-        blob_engine.clone(),
-        directory_service.clone(),
-    )
-    .await
-    .map_err(|e| format!("failed to construct build service '{}': {e}", cli.build_service_addr))?;
+    let build_service: std::sync::Arc<dyn buildservice::BuildService> =
+        if let Some(rest) = cli.build_service_addr.strip_prefix("local:") {
+            let build_root = if rest.is_empty() {
+                std::env::temp_dir().join("quenix-builds")
+            } else {
+                std::path::PathBuf::from(rest)
+            };
+            let store_dir = cli
+                .materialize_dir
+                .clone()
+                .unwrap_or_else(|| std::path::PathBuf::from(&cli.store_dir));
+            tracing::info!(
+                build_root = %build_root.display(),
+                store_dir = %store_dir.display(),
+                "using LocalBuildService"
+            );
+            std::sync::Arc::new(local_builder::LocalBuildService::new(
+                build_root,
+                store_dir,
+                blob_engine.clone(),
+                directory_service.clone(),
+                cli.max_concurrent_jobs,
+            ))
+        } else {
+            buildservice::from_addr(
+                &cli.build_service_addr,
+                blob_engine.clone(),
+                directory_service.clone(),
+            )
+            .await
+            .map_err(|e| {
+                format!(
+                    "failed to construct build service '{}': {e}",
+                    cli.build_service_addr
+                )
+            })?
+        };
 
     let services = DaemonServices {
         blob_engine,
