@@ -1264,6 +1264,87 @@ impl EvalBridge for QuenixService {
             String::from_utf8_lossy(&r.name).to_string()
         };
 
+        let raw_str = path.to_string_lossy();
+        if let Some(node) = self
+            .resolve_store_node(&r.session_id, &raw_str, false)
+            .await?
+        {
+            if r.recursive {
+                let info = self
+                    .persist_node_as_ca(&name, node, r.expected_hash.as_ref())
+                    .await?;
+                return Ok(Response::new(info));
+            }
+            if let Node::File { digest, size, .. } = node {
+                let services = self.sessions.services();
+                let mut reader = services
+                    .blob_engine
+                    .open_read(&digest, Some(size))
+                    .await
+                    .map_err(|e| Status::internal(e.to_string()))?
+                    .ok_or_else(|| Status::not_found(format!("missing blob {digest}")))?;
+                let exp_nix = r.expected_hash.as_ref().map(proto_to_nix_hash).transpose()?;
+                let algo = exp_nix
+                    .as_ref()
+                    .map(NixHash::algo)
+                    .unwrap_or(nix_compat::nixhash::HashAlgo::Sha256);
+                let mut sink = tokio::io::sink();
+                let (_, actual_hash) =
+                    nix_compat::nixhash::copy_buf_hashed(&mut reader, &mut sink, algo)
+                        .await
+                        .map_err(|e| {
+                            Status::internal(format!("failed to hash {raw_str}: {e}"))
+                        })?;
+                if let Some(exp_hash) = exp_nix
+                    && exp_hash != actual_hash
+                {
+                    return Err(crate::errors::hash_mismatch(
+                        &name,
+                        r.expected_hash.clone(),
+                        Some(nix_hash_to_proto(&actual_hash)),
+                    ));
+                }
+                let sp_name = StorePathName::from_str(&name).map_err(|e| {
+                    Status::invalid_argument(format!("invalid store path name '{name}': {e}"))
+                })?;
+                let ca_hash = CAHash::Flat(actual_hash);
+                let store_path =
+                    build_ca_path(sp_name, false, &ca_hash.hash(), [], false).to_owned();
+                let node = Node::File {
+                    digest,
+                    size,
+                    executable: false,
+                };
+                let (nar_size, nar_sha256) = services
+                    .nar_calculation_service
+                    .calculate_nar(&node)
+                    .await
+                    .map_err(|e| Status::internal(format!("failed to calculate NAR: {e}")))?;
+                let path_info = PathInfo {
+                    store_path: store_path.clone(),
+                    node,
+                    references: vec![],
+                    nar_size,
+                    nar_sha256,
+                    signatures: vec![],
+                    deriver: None,
+                    ca: Some(ca_hash),
+                };
+                services
+                    .path_info_service
+                    .put(path_info)
+                    .await
+                    .map_err(|e| Status::internal(format!("failed to persist PathInfo: {e}")))?;
+                return Ok(Response::new(StorePathInfo {
+                    store_path: store_path.to_absolute_path(),
+                    nar_sha256: Bytes::copy_from_slice(&nar_sha256),
+                    nar_size,
+                    references: Vec::new(),
+                    deriver: String::new(),
+                }));
+            }
+        }
+
         if !r.recursive {
             let info = self
                 .persist_flat_file_as_ca(&name, &path, r.expected_hash.as_ref())

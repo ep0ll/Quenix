@@ -6,6 +6,8 @@ members = [
     "crates/quenix-eval-client",
     "crates/quenix-flake",
     "crates/quenix-eval",
+    "crates/quenix-js",
+    "crates/quenix-js-cli",
     "crates/quenixd",
 ]
 exclude = ["deps/snix"]

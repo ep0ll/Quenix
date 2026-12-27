@@ -1,0 +1,13 @@
+[package]
+name = "quenix-js"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bstr.workspace = true
+quenix-eval-client = { path = "../quenix-eval-client" }
+quenix-flake = { path = "../quenix-flake" }
+serde_json.workspace = true
+v8 = { path = "../../../rusty_v8" }
