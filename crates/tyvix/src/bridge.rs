@@ -271,6 +271,14 @@ pub(crate) fn js_to_nix_expr(
     }
     if val.is_object() {
         let obj: v8::Local<'_, v8::Object> = val.try_into().map_err(|_| "expected Object")?;
+        let sym_name =
+            v8::String::new(scope, "quenix.lazyExpr").ok_or("failed to allocate symbol key")?;
+        let lazy_sym = v8::Symbol::for_key(scope, sym_name);
+        if let Some(lazy_expr) = obj.get(scope, lazy_sym.into())
+            && lazy_expr.is_string()
+        {
+            return Ok(format!("({})", lazy_expr.to_rust_string_lossy(scope)));
+        }
         let names = obj
             .get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
             .ok_or("failed to enumerate object keys")?;

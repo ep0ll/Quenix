@@ -1277,12 +1277,13 @@ impl EvalBridge for QuenixService {
             }
             if let Node::File { digest, size, .. } = node {
                 let services = self.sessions.services();
-                let mut reader = services
+                let reader = services
                     .blob_engine
                     .open_read(&digest, Some(size))
                     .await
                     .map_err(|e| Status::internal(e.to_string()))?
                     .ok_or_else(|| Status::not_found(format!("missing blob {digest}")))?;
+                let mut reader = tokio::io::BufReader::new(reader);
                 let exp_nix = r.expected_hash.as_ref().map(proto_to_nix_hash).transpose()?;
                 let algo = exp_nix
                     .as_ref()

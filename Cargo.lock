@@ -3611,35 +3611,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "quenix-js"
-version = "0.1.0"
-dependencies = [
- "bstr",
- "quenix-eval-client",
- "quenix-flake",
- "serde_json",
- "v8",
-]
-
-[[package]]
-name = "quenix-js-cli"
-version = "0.1.0"
-dependencies = [
- "clap",
- "console 0.15.11",
- "hyper-util",
- "indicatif 0.17.11",
- "quenix-eval-client",
- "quenix-js",
- "quenix-proto",
- "tokio",
- "tonic",
- "tower 0.4.13",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "quenix-proto"
 version = "0.1.0"
 dependencies = [
@@ -5614,6 +5585,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
+name = "tyvix"
+version = "0.1.0"
+dependencies = [
+ "bstr",
+ "quenix-eval-client",
+ "quenix-flake",
+ "serde_json",
+ "v8",
+]
+
+[[package]]
 name = "unarray"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5726,6 +5708,24 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
+
+[[package]]
+name = "velto-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "console 0.15.11",
+ "hyper-util",
+ "indicatif 0.17.11",
+ "quenix-eval-client",
+ "quenix-proto",
+ "tokio",
+ "tonic",
+ "tower 0.4.13",
+ "tracing",
+ "tracing-subscriber",
+ "tyvix",
+]
 
 [[package]]
 name = "version_check"

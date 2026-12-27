@@ -8,7 +8,7 @@ use console::style;
 use hyper_util::rt::TokioIo;
 use indicatif::{ProgressBar, ProgressStyle};
 use quenix_eval_client::{GrpcEvalIO, SessionContext};
-use quenix_js::{EvalOptions, ProgressCallback, eval_js_with_options};
+use tyvix::{EvalOptions, ProgressCallback, eval_js_with_options};
 use quenix_proto::eval::v1::eval_bridge_client::EvalBridgeClient;
 use quenix_proto::eval::v1::{CloseSessionRequest, CreateSessionRequest, PingRequest};
 use tokio::net::UnixStream;
@@ -18,9 +18,9 @@ use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "quenix-js",
+    name = "velto",
     version,
-    about = "JavaScript (V8) frontend for Quenix over gRPC / Unix socket"
+    about = "Velto CLI — Tyvix (TypeScript/JavaScript) frontend for Quenix over gRPC / Unix socket"
 )]
 struct Cli {
     /// gRPC endpoint of `quenixd` (`http://...`, `unix:///path.sock`, or `/path.sock`).
@@ -195,7 +195,7 @@ async fn run(
     };
 
     if let Some(ref pb) = spinner {
-        pb.set_message("evaluating JavaScript...");
+        pb.set_message("evaluating Tyvix...");
     }
 
     let json_output = cli.json;

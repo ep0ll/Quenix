@@ -1,16 +1,17 @@
-//! JavaScript frontend for Quenix backed by V8 (`rusty_v8`), `quenix-eval-client`,
-//! and `quenix-flake`.
+//! **Tyvix** — TypeScript/JavaScript frontend for Quenix backed by V8 (`rusty_v8`),
+//! `quenix-eval-client`, and `quenix-flake`.
 //!
+//! Run Tyvix scripts and inline expressions with the **Velto** CLI (`velto`).
 //! All Nix evaluation runs through the sandboxed `GrpcEvalIO` boundary talking to
 //! `quenixd` over gRPC or a Unix domain socket.
 //!
-//! Eager Nix-to-JavaScript type mapping:
+//! Eager Nix-to-Tyvix (JS/TS) type mapping:
 //! - `null` -> `null`, `bool` -> `boolean`, `int` / `float` -> `number`, `string` / `path` -> `string`
 //! - `list` -> native JS `Array`
 //! - `attrset` -> native JS `Map` (preserves key order, safe keys)
 //! - `function` / `builtin` -> callable auto-curried JS `Function`
 //!
-//! Lazy `Proxy` handles (`lazyNix`, `nixpkgs(ref)` without `attr`, `quenix.lazy`) let you
+//! Lazy `Proxy` handles (`lazyNix`, `nixpkgs(ref)` without `attr`, `tyvix.lazy`) let you
 //! traverse massive attrsets like `nixpkgs` with natural dot-access (`pkgs.hello.name.value()`)
 //! without eagerly evaluating unrelated attributes.
 

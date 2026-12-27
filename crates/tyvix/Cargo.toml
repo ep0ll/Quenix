@@ -1,5 +1,5 @@
 [package]
-name = "quenix-js"
+name = "tyvix"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
